@@ -1,0 +1,91 @@
+# Standard Issue v0.3
+
+3D open-world Android tycoon game (Godot 4.8, GDScript, Compatibility renderer).
+Original town (Palmetto Flats), original art, Schedule I-style mechanics.
+All crafting/growing/mixing steps are abstract game actions modelled on real
+underlying science — no real-world illicit instructions anywhere in the game.
+
+## Layout
+- `project.godot`, `main.tscn`, `icon.svg` + `icon*.png` (adaptive icon layers,
+  `tools/make_icon.py`), `export_presets.cfg`
+- `scripts/main.gd` — the whole game, procedural world + systems (~11,200 lines: town, businesses,
+  science crafting, police/factions/weapons/capture, weather, wildlife/pets/fishing,
+  swamp/airboats/jetskis, hijacking/chop shop, hotels, lockpicking/robberies/bank heist,
+  Easter eggs, skills, Florida-noir UI, v0.3 graphics overhaul: procedural textures,
+  world-scale UVs, sky/clouds/shadows, quality presets + FOV/FPS/frame-cap settings,
+  visible 3D plants + 56-item buyable equipment catalogue, visible crafting
+  stations for kitchen/oils/lab/legit/mixing with animated props + stock shelves)
+
+## Build (this machine)
+- Godot 4.8-stable: `~/workspace/godot-toolchain/Godot_v4.8-stable_linux.x86_64`
+- Export templates: `~/.local/share/godot/export_templates/4.8.stable/`
+  (android_release.apk / android_debug.apk from the official .tpz in
+  `~/workspace/godot-toolchain/downloads/`)
+- JDK 17: `~/workspace/.android-toolchain/jdk`
+- Android SDK: `~/workspace/godot-toolchain/sdk`
+  (platform-tools, build-tools 36.1.0, platforms/android-36; sdkmanager could
+  not traverse the egress proxy, so SDK zips were fetched directly from
+  dl.google.com and unpacked into the standard SDK layout)
+- Editor settings (`~/.config/godot/editor_settings-4.8.tres`) point
+  `export/android/java_sdk_path` and `export/android/android_sdk_path` at the above.
+- Release keystore: `~/workspace/godot-toolchain/signing/standard-issue.keystore`
+  (alias `standardissue`; password in the build notes/changelog process — keep private)
+
+Export:
+```
+Godot --headless --path . --export-release "Android" out-unsigned.apk
+zipalign -f -p 4 out-unsigned.apk aligned.apk
+apksigner sign --ks standard-issue.keystore --out StandardIssue-v0.3.apk aligned.apk
+```
+
+## Dev checks
+- Parse: `Godot --headless --path . --check-only --script scripts/main.gd`
+- Systems autotest: `Godot --headless --path . -- --autotest`
+  (v0.1 loop + tame/train/hunt/cook, boat+airboat fishing, jetski fall/remount/
+  race, hotwire/carjack/chop, hotel rent/stash/sleep/alias, lockpick/safe/
+  robbery/deposit/secret, save/load with pets; prints AUTOTEST_OK +
+  AUTOTEST_WILDLIFE_OK)
+- Screenshots: `xvfb-run Godot --path . --resolution 2400x1080 -- --shot=start`
+  (modes: start, controls, hud_town, hud_editor, weapon, signs_day, signs_night,
+  interstate, eyesore, hud, phone_home, phone, shop, map, lockpick, fishing, animals, hotel,
+  motel_ext, grow_tent, downtown_day, vehicle, equipment_shop, warehouse_rows,
+  kitchen, oils, lab, legit)
+
+## Controls
+LANDSCAPE LOCKED (sensor-landscape). Touch (CoD Mobile-style circular HUD,
+v0.2.1): big gold-ring joystick edge = sprint (+ round Sprint Lock), drag
+right look, circular icon buttons (big FIRE bullet, ADS scope, Jump/Crouch/
+Prone figures, Reload, Swap, Melee knife, Throw grenade, context Interact,
+Phone/Pause), circular player-centred minimap, compass strip with degrees,
+weapon card + icon hotbar slots. HUD Preset Editor (Pause or Settings):
+drag buttons, pinch/slider size + opacity, Default/CoD-style/Minimal/
+Left-handed presets, labels toggle, persistent layout. Controller: sticks move/look, LT ADS, RT fire,
+A jump, X interact/reload, B crouch, Y swap, LB throw, RB melee, d-pad
+phone/fish/wheel, hot-plug + glyphs + rumble. Desktop: WASD+mouse, E, Space,
+Shift sprint, Ctrl crouch, Tab phone, Q weapon, R reload, Esc.
+Sprint drains stamina (exhaustion, regen delay, gym raises max).
+Vehicles: everything with an engine drives (golf cart to helicopter);
+traffic lights/signs enforced - tickets for reds/speeding.
+Sneak behind people to pickpocket; search containers Fallout-style.
+Lockpicking: rotate pick to sweet spot, turn tension, don't snap pins.
+Settings (phone): UI scale/opacity/left-handed/colourblind heat, look
+sensitivity, deadzone, invert Y, gyro, aim assist, auto-sprint, ADS mode.
+
+## v0.2.1 (this build)
+CoD Mobile-style circular HUD replacing the boxy buttons (original
+procedural pictograms), circular minimap, compass ticks, weapon card,
+HUD Preset Editor with drag/pinch/presets, right-edge clipping fixed.
+See CHANGELOG-v0.2.1.md.
+
+## v0.2
+Wildlife/pets/hunting/cooking, boat fishing minigame, Palmetto Swamp +
+airboats, jetskis + races/stunts, vehicle hijacking + chop shop, 3 hotels/
+motels (rent/stash/buy as fronts), Fallout-style lockpicking, safes,
+robberies, bank heist + safe deposit boxes, 14 Easter eggs, skills page,
+full UI overhaul. See CHANGELOG-v0.2.md for the honest in-vs-roadmap split.
+
+## Roadmap v0.3+
+NPC animation + sound, ADS, territory overlays, full hurricane chain,
+checkpoints, physical heist crew, vehicle/character customisation depth,
+prison/court depth, mayor/elections depth, news/radio depth, festivals,
+investing, pool/darts/poker, armoured truck, bespoke UI icon art.
