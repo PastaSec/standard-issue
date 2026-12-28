@@ -196,11 +196,109 @@ var compass: Control
 var joy_base: Control
 var joy_knob: Control
 var phone_tab := "Messages"
+var phone_close_btn: Button
+# interactive map state (v0.3.1)
+var map_filters := {"businesses": true, "customers": true, "properties": true, "vehicles": false, "secrets": true, "territory": false, "animals": false}
+var map_center := Vector2.ZERO
+var map_scale := 0.0  # px per metre, 0 = fit on first open
+var map_selected := {}
+var waypoint_active := false
+var waypoint_pos := Vector3.ZERO
+var waypoint_name := ""
+var full_map_control: Control
 
 class MapControl:
 	extends Control
 	var game = null
 	var full := false
+	var _touches := {}
+	var _press_pos := Vector2.ZERO
+	var _press_msec := 0
+	var _moved := 0.0
+	var _pinch_dist := 0.0
+	func _ready() -> void:
+		mouse_filter = Control.MOUSE_FILTER_STOP
+		clip_contents = true
+	func _gui_input(event: InputEvent) -> void:
+		if game == null:
+			return
+		if not full:
+			# minimap tap opens the full interactive map
+			if (event is InputEventScreenTouch and event.pressed) or (event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT and event.device != -2):
+				game._open_full_map()
+				accept_event()
+			return
+		if event is InputEventScreenTouch:
+			var t := event as InputEventScreenTouch
+			if t.pressed:
+				_touches[t.index] = t.position
+				if _touches.size() == 1:
+					_press_pos = t.position; _press_msec = Time.get_ticks_msec(); _moved = 0.0
+				elif _touches.size() == 2:
+					var pts := _touches.values()
+					_pinch_dist = (pts[0] as Vector2).distance_to(pts[1])
+			else:
+				var was_single := _touches.size() == 1
+				_touches.erase(t.index)
+				if was_single and _moved < 18.0 and Time.get_ticks_msec() - _press_msec < 450:
+					game._map_tap(_m2w(t.position))
+			accept_event()
+		elif event is InputEventScreenDrag:
+			var d := event as InputEventScreenDrag
+			var before := _touches.duplicate()
+			_touches[d.index] = d.position
+			if _touches.size() >= 2 and before.size() >= 2:
+				var pts := _touches.values()
+				var nd: float = (pts[0] as Vector2).distance_to(pts[1])
+				if _pinch_dist > 8.0:
+					_zoom_at((pts[0] as Vector2 + pts[1] as Vector2) * 0.5, nd / _pinch_dist)
+				_pinch_dist = nd
+				_moved += 40.0
+			elif _touches.size() == 1:
+				_moved += d.relative.length()
+				game.map_center -= d.relative / game.map_scale
+				game._clamp_map_center()
+				queue_redraw()
+			accept_event()
+		elif event is InputEventMagnifyGesture:
+			_zoom_at(event.position, event.factor)
+			accept_event()
+		elif event is InputEventPanGesture:
+			game.map_center += event.delta * 6.0 / game.map_scale
+			game._clamp_map_center(); queue_redraw()
+			accept_event()
+		elif event is InputEventMouseButton:
+			var mb := event as InputEventMouseButton
+			if mb.device == -2:
+				return  # emulated from touch; touch path already handled it
+			if mb.button_index == MOUSE_BUTTON_WHEEL_UP and mb.pressed:
+				_zoom_at(mb.position, 1.15)
+			elif mb.button_index == MOUSE_BUTTON_WHEEL_DOWN and mb.pressed:
+				_zoom_at(mb.position, 1.0 / 1.15)
+			elif mb.button_index == MOUSE_BUTTON_LEFT:
+				if mb.pressed:
+					_press_pos = mb.position; _press_msec = Time.get_ticks_msec(); _moved = 0.0
+				elif _moved < 18.0 and Time.get_ticks_msec() - _press_msec < 450:
+					game._map_tap(_m2w(mb.position))
+			accept_event()
+		elif event is InputEventMouseMotion:
+			var mm := event as InputEventMouseMotion
+			if mm.device == -2:
+				return
+			if mm.button_mask & MOUSE_BUTTON_MASK_LEFT:
+				_moved += mm.relative.length()
+				game.map_center -= mm.relative / game.map_scale
+				game._clamp_map_center(); queue_redraw()
+				accept_event()
+	func _zoom_at(screen_pos: Vector2, factor: float) -> void:
+		var before := _m2w(screen_pos)
+		game.map_scale = clampf(game.map_scale * factor, 0.25, 6.0)
+		var after := _m2w(screen_pos)
+		game.map_center += before - after
+		game._clamp_map_center()
+		queue_redraw()
+	func _m2w(px: Vector2) -> Vector2:
+		return game.map_center + (px - size * 0.5) / game.map_scale
 	func _draw() -> void:
 		if game == null:
 			return
@@ -260,6 +358,11 @@ class MapControl:
 			op = _clip_circle(op, c, rad - 11.0)
 			draw_circle(op, 6.0, Color(1, 0.3, 0.25))
 			draw_arc(op, 9.0, 0, TAU, 24, Color.WHITE, 2.0)
+		if game.waypoint_active:
+			var wp := c + (Vector2(game.waypoint_pos.x, game.waypoint_pos.z) - centre) / span * rad * 2.0
+			wp = _clip_circle(wp, c, rad - 11.0)
+			draw_colored_polygon(PackedVector2Array([wp + Vector2(0, -9), wp + Vector2(7, 0), wp + Vector2(0, 9), wp + Vector2(-7, 0)]), Color(1, 0.3, 0.95))
+			draw_arc(wp, 11.0, 0, TAU, 24, Color.WHITE, 1.8)
 		if game.player:
 			var fwd := Vector2(-sin(game.yaw), -cos(game.yaw))
 			var side := Vector2(-fwd.y, fwd.x)
@@ -274,49 +377,76 @@ class MapControl:
 			return c + off.normalized() * rad
 		return p
 	func _draw_full() -> void:
-		var r := Rect2(Vector2.ZERO, size)
-		draw_rect(r, Color(0.08, 0.14, 0.1, 0.92))
+		if game.map_scale <= 0.0:
+			game.map_scale = minf(size.x, size.y) / 980.0
+			draw_rect(Rect2(Vector2.ZERO, size), Color(0.08, 0.14, 0.1, 0.95))
 		var zones := [
-			[Rect2(-450, 150, 300, 300), Color(0.45, 0.3, 0.18)],
-			[Rect2(-150, -150, 300, 300), Color(0.35, 0.35, 0.45)],
-			[Rect2(-450, -450, 600, 300), Color(0.2, 0.4, 0.2)],
-			[Rect2(150, 150, 230, 300), Color(0.4, 0.32, 0.22)],
-			[Rect2(150, -450, 230, 300), Color(0.15, 0.5, 0.25)],
-			[Rect2(380, -450, 70, 900), Color(0.15, 0.35, 0.7)],
-			[Rect2(285, -460, 113, 295), Color(0.12, 0.34, 0.2)],
+			[Rect2(-450, 150, 300, 300), Color(0.45, 0.3, 0.18), "MOTEL ROW"],
+			[Rect2(-150, -150, 300, 300), Color(0.35, 0.35, 0.45), "DOWNTOWN"],
+			[Rect2(-450, -450, 600, 300), Color(0.2, 0.4, 0.2), "SUBURBS"],
+			[Rect2(150, 150, 230, 300), Color(0.4, 0.32, 0.22), "INDUSTRIAL"],
+			[Rect2(150, -450, 230, 300), Color(0.15, 0.5, 0.25), "PARK"],
+			[Rect2(380, -450, 70, 900), Color(0.15, 0.35, 0.7), "RIVER"],
+			[Rect2(285, -460, 113, 295), Color(0.12, 0.34, 0.2), "SWAMP"],
 		]
 		for z in zones:
 			var wr: Rect2 = z[0]
-			var p1 := _w2m(Vector2(wr.position.x, wr.position.y))
-			var p2 := _w2m(Vector2(wr.position.x + wr.size.x, wr.position.y + wr.size.y))
+			var p1 := _w2m(wr.position)
+			var p2 := _w2m(wr.position + wr.size)
 			draw_rect(Rect2(p1, p2 - p1), z[1])
+		# faction territory overlay
+		if game.map_filters.get("territory", false):
+			var terr := [[Rect2(-450, -450, 450, 900), Color(0.3, 0.9, 0.4, 0.20), "PALMETTO CREW"],
+				[Rect2(150, -450, 300, 900), Color(0.95, 0.45, 0.2, 0.20), "IRON PALMS MC"],
+				[Rect2(-150, -150, 300, 300), Color(0.75, 0.35, 0.95, 0.22), "SYNDICATE"]]
+			for t in terr:
+				var tr: Rect2 = t[0]
+				var tp1 := _w2m(tr.position); var tp2 := _w2m(tr.position + tr.size)
+				draw_rect(Rect2(tp1, tp2 - tp1), t[1])
+				draw_string(get_theme_default_font(), tp1 + Vector2(8, 20), t[2], HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Color.WHITE)
+		# roads: street grid + I-404 diagonal
 		for i in range(-4, 5):
-			var a := _w2m(Vector2(i * 100, -450)); var b := _w2m(Vector2(i * 100, 450))
-			draw_line(a, b, Color(0, 0, 0, 0.35), 2.0)
-			var cc := _w2m(Vector2(-450, i * 100)); var d := _w2m(Vector2(450, i * 100))
-			draw_line(cc, d, Color(0, 0, 0, 0.35), 2.0)
-		for b in game.businesses:
-			draw_circle(_w2m(Vector2(b.pos.x, b.pos.z)), 4.0, Color(1, 0.85, 0.2))
-		for cu in game.customers:
-			if cu.unlocked:
-				draw_circle(_w2m(Vector2(cu.pos.x, cu.pos.z)), 3.0, Color(0.4, 1, 0.5))
-		for h in game.hotels:
-			draw_circle(_w2m(Vector2(h.pos.x, h.pos.z)), 6.0, Color(1, 0.45, 0.85))
-		for pet in game.pets:
-			draw_circle(_w2m(Vector2(pet.node.global_position.x, pet.node.global_position.z)), 4.0, Color(0.4, 0.95, 0.9))
-		draw_string(get_theme_default_font(), _w2m(Vector2(300, -430)), "SWAMP", HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Color(0.75, 1, 0.8))
-		draw_string(get_theme_default_font(), Vector2(10, size.y - 10), "Gold biz | Green customer | Pink hotel | Teal pet | Red objective", HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color.WHITE)
+			draw_line(_w2m(Vector2(i * 100, -450)), _w2m(Vector2(i * 100, 450)), Color(0.12, 0.12, 0.14, 0.85), maxf(2.0, 7.0 * game.map_scale))
+			draw_line(_w2m(Vector2(-450, i * 100)), _w2m(Vector2(450, i * 100)), Color(0.12, 0.12, 0.14, 0.85), maxf(2.0, 7.0 * game.map_scale))
+		draw_line(_w2m(Vector2(-450, 430)), _w2m(Vector2(380, 120)), Color(0.25, 0.25, 0.3, 0.95), maxf(4.0, 14.0 * game.map_scale))
+		draw_string(get_theme_default_font(), _w2m(Vector2(-120, 300)), "I-404", HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Color(0.85, 0.9, 1))
+		for z in zones:
+			var wr2: Rect2 = z[0]
+			draw_string(get_theme_default_font(), _w2m(wr2.position + Vector2(10, 26)), z[2], HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Color(1, 1, 1, 0.75))
+		# markers per filters
+		for m in game._map_markers():
+			var mp := _w2m(m.pos)
+			if mp.x < -20 or mp.y < -20 or mp.x > size.x + 20 or mp.y > size.y + 20:
+				continue
+			var col: Color = m.color
+			var rad := 7.0 if m.kind in ["hotel", "property"] else 5.5
+			draw_circle(mp, rad, col)
+			draw_arc(mp, rad, 0, TAU, 20, Color(0, 0, 0, 0.65), 1.6)
+			if m.get("owned", false):
+				draw_arc(mp, rad + 4.0, 0, TAU, 20, Color(0.4, 0.95, 0.9), 2.2)
+		if not game.map_selected.is_empty():
+			var sp := _w2m(game.map_selected.pos)
+			draw_arc(sp, 15.0, 0, TAU, 28, Color.WHITE, 3.0)
+			draw_arc(sp, 19.0, 0, TAU, 28, Color(1, 0.72, 0.25), 2.0)
+			draw_string(get_theme_default_font(), sp + Vector2(20, 5), str(game.map_selected.name), HORIZONTAL_ALIGNMENT_LEFT, -1, 17, Color.WHITE)
+		if game.waypoint_active:
+			var wp := _w2m(Vector2(game.waypoint_pos.x, game.waypoint_pos.z))
+			draw_colored_polygon(PackedVector2Array([wp + Vector2(0, -14), wp + Vector2(10, 0), wp + Vector2(0, 14), wp + Vector2(-10, 0)]), Color(1, 0.3, 0.95))
+			draw_arc(wp, 17.0, 0, TAU, 28, Color.WHITE, 2.0)
 		if game.has_objective:
 			var op := _w2m(Vector2(game.objective_pos.x, game.objective_pos.z))
-			draw_circle(op, 6.0, Color(1, 0.25, 0.25))
-			draw_arc(op, 9.0, 0, TAU, 24, Color(1, 1, 1), 2.0)
+			draw_circle(op, 7.0, Color(1, 0.25, 0.25))
+			draw_arc(op, 11.0, 0, TAU, 24, Color.WHITE, 2.0)
 		if game.player:
 			var pp := _w2m(Vector2(game.player.global_position.x, game.player.global_position.z))
-			var fwd := Vector2(-sin(game.yaw), cos(game.yaw))
-			draw_circle(pp, 5.0, Color.WHITE)
-			draw_line(pp, pp + Vector2(fwd.x, -fwd.y) * 14.0, Color.WHITE, 3.0)
+			var fwd := Vector2(-sin(game.yaw), -cos(game.yaw))
+			var side := Vector2(-fwd.y, fwd.x)
+			draw_colored_polygon(PackedVector2Array([pp + fwd * 15.0, pp - fwd * 9.0 + side * 8.0, pp - fwd * 9.0 - side * 8.0]), Color.WHITE)
+			draw_arc(pp, 18.0, 0, TAU, 28, Color(1, 0.72, 0.25), 2.4)
+		draw_rect(Rect2(0, size.y - 30, size.x, 30), Color(0, 0, 0, 0.55))
+		draw_string(get_theme_default_font(), Vector2(10, size.y - 9), "Drag pan - pinch/wheel zoom - tap marker/ground - gold biz, green customer, pink hotel, cyan owned, magenta waypoint", HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color.WHITE)
 	func _w2m(w: Vector2) -> Vector2:
-		return Vector2((w.x + 450.0) / 900.0 * size.x, (w.y + 450.0) / 900.0 * size.y)
+		return size * 0.5 + (w - game.map_center) * game.map_scale
 
 class CompassControl:
 	extends Control
@@ -560,7 +690,7 @@ class WeaponCard:
 	func _gui_input(event: InputEvent) -> void:
 		if game == null or game.hud_editing:
 			return
-		if event is InputEventMouseButton and event.pressed:
+		if event is InputEventMouseButton and event.pressed and event.device != -2:
 			game._weapon_wheel()
 			accept_event()
 		if event is InputEventScreenTouch and event.pressed:
@@ -615,6 +745,7 @@ func _ready() -> void:
 	_build_extra_storefronts()
 	_build_traffic_and_loot()
 	_build_outdoor_equipment()
+	get_tree().quit_on_go_back = false  # Back handled by _handle_back stack, never accidental quit
 	_setup_controller()
 	_reset_state(false)
 	if FileAccess.file_exists(SAVE_PATH):
@@ -2249,7 +2380,7 @@ func _build_ui() -> void:
 	minimap.anchor_left = 1; minimap.anchor_right = 1
 	minimap.offset_left = -196; minimap.offset_right = -16
 	minimap.offset_top = 12; minimap.offset_bottom = 192
-	minimap.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	minimap.mouse_filter = Control.MOUSE_FILTER_STOP  # tap opens full map
 	ui.add_child(minimap)
 	# joystick (large translucent disc, gold ring)
 	joy_base = StickControl.new()
@@ -2361,7 +2492,7 @@ func _build_start_panel() -> void:
 	start_panel.add_child(v)
 	var title := _lbl(v, "STANDARD ISSUE", 54, UI_ACCENT)
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	var sub := _lbl(v, "PALMETTO FLATS, FLORIDA - v0.3\nGraphics overhaul, visible plants, buyable equipment. Animals, swamp, heists, secrets.", 22, UI_TEAL)
+	var sub := _lbl(v, "PALMETTO FLATS, FLORIDA - v0.3.1\nGraphics overhaul, visible plants, buyable equipment. Animals, swamp, heists, secrets.", 22, UI_TEAL)
 	sub.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	var controls := _lbl(v, "Left stick move (edge = sprint) - drag right to look - round icon buttons do the labelled thing. Controller supported. Settings > HUD Preset Editor to drag/resize buttons.\nGrow -> dry/cure -> package/mix -> sell -> reinvest. Curfew 22:00. Sleep to save.", 20, Color(0.85, 0.9, 0.85))
@@ -2382,13 +2513,14 @@ func _build_start_panel() -> void:
 	setb.pressed.connect(func() -> void:
 		phone_tab = "Settings"
 		phone_panel.visible = true
+		phone_panel.move_to_front()
 		_refresh_phone())
 	var newg := _btn(v, "New Game (wipe save)", 22)
 	newg.pressed.connect(func() -> void:
 		_reset_state(true)
 		_refresh_all_ui()
 		toast("Fresh start. $120, seeds in pocket, motel room waiting."))
-	_lbl(v, "v0.3 - Procedural textures, real lighting/shadows, detailed buildings/interiors, visible grow plants + equipment catalogue. Landscape locked.", 17, Color(0.7, 0.75, 0.7)).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_lbl(v, "v0.3.1 - Back button + interactive map. Procedural textures, real lighting/shadows, detailed buildings/interiors, visible grow plants + equipment catalogue. Landscape locked.", 17, Color(0.7, 0.75, 0.7)).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 
 func _build_pause_panel() -> void:
 	pause_panel = _panel(ui, Vector4(0.3, 0.12, 0.7, 0.88), Vector4.ZERO)
@@ -2406,6 +2538,7 @@ func _build_pause_panel() -> void:
 	pset.pressed.connect(func() -> void:
 		phone_tab = "Settings"
 		phone_panel.visible = true
+		phone_panel.move_to_front()
 		_refresh_phone())
 	var phud := _btn(v, "HUD Preset Editor (drag buttons)", 24)
 	phud.pressed.connect(func() -> void: _open_hud_editor())
@@ -2428,7 +2561,14 @@ func _build_phone_panel() -> void:
 	var v := VBoxContainer.new()
 	v.add_theme_constant_override("separation", 8)
 	phone_panel.add_child(v)
-	phone_title = _lbl(v, "PHONE", 28, UI_ACCENT)
+	var header := HBoxContainer.new()
+	header.add_theme_constant_override("separation", 10)
+	v.add_child(header)
+	phone_title = _lbl(header, "PHONE", 28, UI_ACCENT)
+	phone_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	phone_close_btn = _btn(header, "\u2715 Close", 26)
+	phone_close_btn.custom_minimum_size = Vector2(190, 66)
+	phone_close_btn.pressed.connect(_close_phone)
 	var tabs := GridContainer.new()
 	tabs.columns = 5
 	tabs.add_theme_constant_override("h_separation", 6)
@@ -2451,8 +2591,9 @@ func _build_phone_panel() -> void:
 	phone_content.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	phone_content.add_theme_constant_override("separation", 8)
 	scroll.add_child(phone_content)
-	var close := _btn(v, "Close Phone", 24)
-	close.pressed.connect(func() -> void: _toggle_phone())
+	var close := _btn(v, "\u2715 Close Phone", 28)
+	close.custom_minimum_size = Vector2(0, 74)
+	close.pressed.connect(_close_phone)
 	phone_panel.visible = false
 
 func _show_start() -> void:
@@ -2471,17 +2612,83 @@ func _toggle_pause() -> void:
 		return
 	paused_game = not paused_game
 	pause_panel.visible = paused_game
+	if paused_game:
+		pause_panel.move_to_front()
 	if OS.has_feature("pc"):
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE if paused_game else Input.MOUSE_MODE_CAPTURED
 
-func _toggle_phone() -> void:
-	if not started:
-		return
-	phone_panel.visible = not phone_panel.visible
-	if phone_panel.visible:
-		_refresh_phone()
+func _close_phone() -> void:
+	# Unconditional: phone can be opened from start/pause Settings where
+	# started/paused guards in _toggle_phone made Close a dead button.
+	phone_panel.visible = false
+	if OS.has_feature("pc") and started and not paused_game and not menu_panel.visible:
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+func _open_phone(tab := "") -> void:
+	if tab != "":
+		phone_tab = tab
+	phone_panel.visible = true
+	phone_panel.move_to_front()
+	_refresh_phone()
 	if OS.has_feature("pc"):
-		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE if phone_panel.visible else Input.MOUSE_MODE_CAPTURED
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+func _toggle_phone() -> void:
+	if phone_panel.visible:
+		_close_phone()
+	elif started:
+		_open_phone()
+
+# Universal Back: Android system Back, Esc, controller B/Circle.
+# One level at a time; no screen traps the player; never quits by accident.
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_GO_BACK_REQUEST:
+		_handle_back()
+
+func _input(event: InputEvent) -> void:
+	var is_back := false
+	if event is InputEventKey and event.pressed and not event.echo:
+		is_back = event.keycode in [KEY_ESCAPE, KEY_BACK]
+	elif event is InputEventJoypadButton and event.pressed and event.button_index == JOY_BUTTON_B:
+		is_back = _any_ui_open()  # in open world B stays crouch (CoD muscle memory)
+	if is_back:
+		_handle_back()
+		get_viewport().set_input_as_handled()
+
+func _any_ui_open() -> bool:
+	return hud_editing or lockpick.active or fishing.active or timing.active or menu_panel.visible or phone_panel.visible or pause_panel.visible or not started
+
+func _handle_back() -> void:
+	if hud_editing:
+		_close_hud_editor(false)  # EXIT discards
+	elif lockpick.active:
+		lockpick.active = false
+		lock_panel.visible = false
+		toast("Backed away from the lock.")
+	elif fishing.active:
+		_fishing_end("Reeled in and packed up.")
+	elif timing.active:
+		timing.active = false
+		timing_panel.visible = false
+	elif menu_panel.visible:
+		close_menu()
+	elif phone_panel.visible:
+		if phone_tab != "Messages":
+			phone_tab = "Messages"  # app -> phone home
+			_refresh_phone()
+		else:
+			_close_phone()
+	elif pause_panel.visible:
+		paused_game = false
+		pause_panel.visible = false
+		if OS.has_feature("pc") and started:
+			Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+	elif not started:
+		show_menu("Quit Standard Issue?", "Progress autosaves. Quit to your home screen?", [
+			{"text": "Quit game", "fn": func() -> void: _save_game(); get_tree().quit()},
+			{"text": "Stay", "fn": func() -> void: close_menu()}])
+	elif started:
+		_toggle_pause()  # in-world Back opens pause, never quits
 
 func toast(msg: String) -> void:
 	hud_toast.text = msg
@@ -2510,6 +2717,7 @@ func show_menu(title: String, body: String, buttons: Array) -> void:
 		if OS.has_feature("pc") and started:
 			Input.mouse_mode = Input.MOUSE_MODE_CAPTURED)
 	menu_panel.visible = true
+	menu_panel.move_to_front()
 	for child in menu_box.get_children():
 		if child is Button:
 			child.grab_focus()
@@ -2567,10 +2775,6 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_E: _do_current_interact()
 			KEY_SPACE: _jump()
 			KEY_TAB, KEY_M: _toggle_phone()
-			KEY_ESCAPE:
-				if phone_panel.visible: _toggle_phone()
-				elif menu_panel.visible: close_menu()
-				else: _toggle_pause()
 			KEY_SHIFT: pass
 			KEY_R: _reload_weapon()
 			KEY_Q:
@@ -3641,6 +3845,11 @@ func _update_objective() -> void:
 			has_objective = true
 			objective_text = "Deliver %dx %s to %s ($%d)" % [o.qty, o.product, o.customer, o.price]
 			return
+	if waypoint_active:
+		objective_pos = waypoint_pos
+		has_objective = true
+		objective_text = "Waypoint: " + waypoint_name
+		return
 	has_objective = false
 	if _carried_baggies() > 0:
 		objective_text = "Check phone for orders, or sample new customers"
@@ -4762,6 +4971,123 @@ func _rival_menu(fid: String) -> void:
 		_syringe_takedown("rival", fid)})
 	show_menu("Rival Dealer - " + f.name, "Selling cheap product in %s. Your edge: better quality, fair prices, reputation." % f.territory, buttons)
 
+
+# ---------------------------------------------------------------- interactive map (v0.3.1)
+func _clamp_map_center() -> void:
+	map_center.x = clampf(map_center.x, -520.0, 560.0)
+	map_center.y = clampf(map_center.y, -560.0, 560.0)
+
+func _open_full_map() -> void:
+	if not started or _menu_open():
+		return
+	map_center = Vector2(player.global_position.x, player.global_position.z)
+	_open_phone("Map")
+
+func _map_markers() -> Array:
+	var out := []
+	if map_filters.get("businesses", true) or map_filters.get("properties", true):
+		for b in businesses:
+			var is_owned: bool = owned.get(b.id, false)
+			if is_owned and not map_filters.get("properties", true) and not map_filters.get("businesses", true):
+				continue
+			if not is_owned and not map_filters.get("businesses", true):
+				continue
+			out.append({"name": b.name, "kind": "property" if is_owned else "business",
+				"pos": Vector2(b.pos.x, b.pos.z), "color": Color(1, 0.85, 0.2), "owned": is_owned,
+				"info": "%s - %s\n%s %02d:00-%02d:00, keeper %s%s" % [b.kind, b.district,
+					"OPEN" if _is_open(b) else "CLOSED", int(b.open_h) % 24, int(b.close_h) % 24, b.keeper,
+					"\nOWNED by you" if is_owned else ("\nFor sale $%d" % int(b.buy_price) if int(b.buy_price) > 0 else "")]})
+	if map_filters.get("properties", true):
+		for h in hotels:
+			var h_owned: bool = owned.get(h.id, false)
+			out.append({"name": h.name, "kind": "hotel", "pos": Vector2(h.pos.x, h.pos.z),
+				"color": Color(1, 0.45, 0.85), "owned": h_owned,
+				"info": "%s - $%d/night, clerk %s%s" % [h.kind, int(h.rate), h.clerk,
+					"\nOWNED by you" if h_owned else "\nFor sale $%d" % int(h.buy_price)]})
+	if map_filters.get("customers", true):
+		for cu in customers:
+			if cu.unlocked:
+				out.append({"name": cu.name, "kind": "customer", "pos": Vector2(cu.pos.x, cu.pos.z),
+					"color": Color(0.4, 1, 0.5), "owned": false,
+					"info": "Customer - likes %s, budget ~$%d" % [str(cu.get("fav", "flower")), int(cu.get("budget", 60))]})
+	if map_filters.get("vehicles", false):
+		for e in stealables:
+			if is_instance_valid(e.node):
+				out.append({"name": str(e.type).capitalize() + " " + str(e.plate), "kind": "vehicle",
+					"pos": Vector2(e.node.global_position.x, e.node.global_position.z),
+					"color": Color(0.65, 0.8, 1), "owned": false,
+					"info": "%s%s, condition %d%%" % ["Driven by NPC" if e.driver else "Parked", ", premium" if e.get("premium", false) else "", int(e.condition)]})
+	if map_filters.get("secrets", true):
+		for sp in secret_points:
+			if secrets_found.has(sp.id):
+				out.append({"name": str(sp.title), "kind": "secret", "pos": Vector2(sp.pos.x, sp.pos.z),
+					"color": Color(1, 0.9, 0.4), "owned": false, "info": "Secret found: " + str(sp.hint)})
+	if map_filters.get("animals", false):
+		for pet in pets:
+			if is_instance_valid(pet.node):
+				out.append({"name": str(pet.get("pet_name", pet.species)), "kind": "pet",
+					"pos": Vector2(pet.node.global_position.x, pet.node.global_position.z),
+					"color": Color(0.4, 0.95, 0.9), "owned": true, "info": "Your pet (" + str(pet.species) + ")"})
+	return out
+
+func _map_tap(world: Vector2) -> void:
+	var best := {}
+	var best_d := maxf(22.0, 34.0 / maxf(map_scale, 0.25))
+	for m in _map_markers():
+		var d: float = (m.pos as Vector2).distance_to(world)
+		if d < best_d:
+			best_d = d
+			best = m
+	if best.is_empty():
+		best = {"name": "Waypoint", "kind": "ground", "pos": world, "color": Color(1, 0.3, 0.95),
+			"owned": false, "info": "Open ground at (%d, %d). Set a waypoint or just look around." % [int(world.x), int(world.y)]}
+	map_selected = best
+	if phone_panel.visible and phone_tab == "Map":
+		call_deferred("_refresh_phone")
+
+func _map_set_waypoint() -> void:
+	if map_selected.is_empty():
+		toast("Tap the map first, then Set Waypoint.")
+		return
+	waypoint_active = true
+	waypoint_pos = Vector3(map_selected.pos.x, 1.0, map_selected.pos.y)
+	waypoint_name = str(map_selected.name)
+	_update_objective()
+	toast("Waypoint set: %s (%dm). Magenta diamond on minimap/compass." % [waypoint_name,
+		int(player.global_position.distance_to(waypoint_pos))])
+	_refresh_phone()
+
+func _map_clear_waypoint() -> void:
+	waypoint_active = false
+	waypoint_name = ""
+	_update_objective()
+	toast("Waypoint cleared.")
+	_refresh_phone()
+
+func _map_taxi() -> void:
+	# Fast travel only to property you own, taxi-style: fare + time pass.
+	if map_selected.is_empty() or not map_selected.get("owned", false):
+		toast("Taxi only runs to property you OWN. Buy a front/hotel first - no teleport cheating.")
+		return
+	var dest := Vector3(map_selected.pos.x, 1.2, map_selected.pos.y)
+	var dist := player.global_position.distance_to(dest)
+	var fare := maxi(5, int(round(4.0 + dist * 0.06)))
+	if cash < fare:
+		toast("Taxi fare $%d - not enough cash." % fare)
+		return
+	cash -= fare
+	time_hours += dist / 1400.0  # ~25 km/h town driving, time really passes
+	if time_hours >= 24.0:
+		time_hours -= 24.0
+		day += 1
+	player.global_position = dest + Vector3(6, 0.5, 6)
+	vel_y = 0.0
+	last_safe_pos = player.global_position
+	_close_phone()
+	toast("Taxi to %s: -$%d, %dm. Time passes, heat cools a touch." % [map_selected.name, fare, int(dist)])
+	heat = maxf(0.0, heat - 4.0)
+	_refresh_all_ui()
+
 # ---------------------------------------------------------------- phone
 func _refresh_phone() -> void:
 	for child in phone_content.get_children():
@@ -4814,15 +5140,53 @@ func _refresh_phone() -> void:
 				var ml := _lbl(phone_content, messages[i], 19)
 				ml.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		"Map":
+			var frow := HBoxContainer.new()
+			frow.add_theme_constant_override("separation", 5)
+			phone_content.add_child(frow)
+			for fname in ["businesses", "customers", "properties", "vehicles", "secrets", "territory", "animals"]:
+				var fn: String = fname
+				var fb := _btn(frow, ("[x] " if map_filters.get(fn, false) else "[ ] ") + fn.capitalize(), 16)
+				fb.custom_minimum_size = Vector2(0, 48)
+				fb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				fb.pressed.connect(func() -> void:
+					map_filters[fn] = not map_filters.get(fn, false)
+					_refresh_phone())
 			var map := MapControl.new()
 			map.game = self
 			map.full = true
-			map.custom_minimum_size = Vector2(760, 520)
+			map.custom_minimum_size = Vector2(760, 168)
 			phone_content.add_child(map)
-			_lbl(phone_content, "Yellow: businesses/venues. Green: unlocked customers. Red: objective.\nDistricts: Motel Row SW, Downtown centre, Suburbs N, Park NE, Industrial SE, River/Docks E, Airstrip S.\nTerritories: Palmetto Crew (Suburbs/Motel), Iron Palms MC (Industrial/Marina), Syndicate (Downtown/Airstrip).", 19).autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-			for b in businesses:
-				_lbl(phone_content, "%s - %s (%s) %02d-%02d%s" % [b.name, b.district, b.kind, int(b.open_h) % 24, int(b.close_h) % 24,
-					" [OWNED]" if owned.get(b.id, false) else ""], 18)
+			full_map_control = map
+			if map_scale <= 0.0:
+				map_center = Vector2(player.global_position.x, player.global_position.z)
+			var card := "Tap a marker or open ground. Drag to pan, pinch to zoom. Minimap tap opens this map."
+			if not map_selected.is_empty():
+				var dist_m := int(player.global_position.distance_to(Vector3(map_selected.pos.x, 0, map_selected.pos.y)))
+				card = "%s (%s) - %dm away\n%s" % [map_selected.name, map_selected.kind, dist_m, map_selected.info]
+			if waypoint_active:
+				card += "\nWaypoint: %s (%dm)" % [waypoint_name, int(player.global_position.distance_to(waypoint_pos))]
+			_lbl(phone_content, card, 20, Color(0.9, 0.95, 0.9)).autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+			var arow := HBoxContainer.new()
+			arow.add_theme_constant_override("separation", 6)
+			phone_content.add_child(arow)
+			var wpb := _btn(arow, "Set Waypoint", 21)
+			wpb.custom_minimum_size = Vector2(0, 54)
+			wpb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			wpb.pressed.connect(_map_set_waypoint)
+			var clb := _btn(arow, "Clear Waypoint", 21)
+			clb.custom_minimum_size = Vector2(0, 54)
+			clb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			clb.pressed.connect(_map_clear_waypoint)
+			var txb := _btn(arow, "Taxi (owned only)", 21)
+			txb.custom_minimum_size = Vector2(0, 54)
+			txb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			txb.pressed.connect(_map_taxi)
+			var ctb := _btn(arow, "Centre on Me", 21)
+			ctb.custom_minimum_size = Vector2(0, 54)
+			ctb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			ctb.pressed.connect(func() -> void:
+				map_center = Vector2(player.global_position.x, player.global_position.z)
+				_refresh_phone())
 		"Products":
 			_lbl(phone_content, "Bagged stock - set your prices. Too high = fewer orders; quality S/A earns premium.", 20).autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 			if bagged.is_empty():
@@ -5939,9 +6303,91 @@ func _autotest() -> void:
 		phone_tab = t
 		_refresh_phone()
 	_toggle_phone()
+	_autotest_back_and_map()
 	_autotest_equipment()
 	print("AUTOTEST_OK counts=", counts)
 	get_tree().quit()
+
+
+func _autotest_back_and_map() -> void:
+	# v0.3.1: close button + universal Back stack + interactive map
+	_start_game()
+	# phone close button (the actual button signal Ian taps)
+	_open_phone("Messages")
+	assert(phone_panel.visible)
+	phone_close_btn.pressed.emit()
+	assert(not phone_panel.visible)
+	# phone opened from start/pause Settings (started=false) must still close
+	started = false
+	phone_tab = "Settings"; phone_panel.visible = true; _refresh_phone()
+	phone_close_btn.pressed.emit()
+	assert(not phone_panel.visible)
+	started = true
+	# Back: phone app -> phone home -> closed
+	_open_phone("Map")
+	_handle_back()
+	assert(phone_panel.visible and phone_tab == "Messages")
+	_handle_back()
+	assert(not phone_panel.visible)
+	# Back: shop/menu -> closed
+	show_menu("Test Shop", "x", [])
+	_handle_back()
+	assert(not menu_panel.visible)
+	# Back: pause -> resume; in-world -> pause; pause -> resume
+	paused_game = true; pause_panel.visible = true
+	_handle_back()
+	assert(not paused_game and not pause_panel.visible)
+	_handle_back()
+	assert(paused_game and pause_panel.visible)
+	_handle_back()
+	assert(not paused_game)
+	# Back: minigames cancel (lockpick / timing / fishing)
+	items.lockpick = 3
+	_start_lockpick({"kind": "safe", "difficulty": 1, "title": "Test Safe"})
+	assert(lockpick.active)
+	_handle_back()
+	assert(not lockpick.active and not lock_panel.visible)
+	timing.active = true; timing_panel.visible = true
+	_handle_back()
+	assert(not timing.active and not timing_panel.visible)
+	fishing.active = true; fish_panel.visible = true
+	_handle_back()
+	assert(not fishing.active and not fish_panel.visible)
+	# Back: HUD editor discards
+	_open_hud_editor()
+	assert(hud_editing)
+	_handle_back()
+	assert(not hud_editing)
+	# Back on start screen: confirm-quit menu, Back again dismisses it
+	started = false; start_panel.visible = true
+	_handle_back()
+	assert(menu_panel.visible)
+	_handle_back()
+	assert(not menu_panel.visible)
+	started = true; start_panel.visible = false
+	# interactive map: open, pan, zoom, tap marker, waypoint set/clear, back out
+	_open_full_map()
+	assert(phone_panel.visible and phone_tab == "Map")
+	var c0 := map_center
+	map_center += Vector2(120, -80); _clamp_map_center()
+	assert(map_center != c0)
+	var s0 := map_scale
+	map_scale = clampf(map_scale * 1.6, 0.25, 6.0)
+	assert(map_scale > s0)
+	var biz: Dictionary = businesses[0]
+	_map_tap(Vector2(biz.pos.x, biz.pos.z))
+	assert(not map_selected.is_empty() and map_selected.name == biz.name)
+	_map_set_waypoint()
+	assert(waypoint_active and waypoint_name == biz.name and has_objective)
+	_map_clear_waypoint()
+	assert(not waypoint_active)
+	_map_tap(Vector2(435, 435))  # river corner, no markers
+	assert(map_selected.kind == "ground")
+	_handle_back()
+	assert(phone_panel.visible and phone_tab == "Messages")
+	_handle_back()
+	assert(not phone_panel.visible)
+	print("AUTOTEST_BACK_MAP_OK close=ok back_stack=ok map=ok")
 
 # ---------------------------------------------------------------- weather & seasons
 var weather := "Clear"
@@ -9177,9 +9623,21 @@ func _screenshot_wildlife(mode: String) -> void:
 			_refresh_phone()
 		"shop":
 			_counter_menu(_business_by_id("marina"))
-		"map":
+		"map", "map_interactive":
 			phone_tab = "Map"
 			phone_panel.visible = true
+			map_center = Vector2(businesses[0].pos.x, businesses[0].pos.z)
+			map_scale = 1.15
+			_refresh_phone()
+			_map_tap(Vector2(businesses[0].pos.x, businesses[0].pos.z))
+			waypoint_active = true
+			waypoint_pos = businesses[0].pos
+			waypoint_name = businesses[0].name
+			_refresh_phone()
+		"phone_close":
+			phone_tab = "Messages"
+			phone_panel.visible = true
+			phone_panel.move_to_front()
 			_refresh_phone()
 		"lockpick":
 			items.lockpick = 5
@@ -9334,14 +9792,17 @@ func _build_feedback_ui() -> void:
 	vignette.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	ui.add_child(vignette)
 	floater_label = _lbl(ui, "", 30, Color(0.55, 1, 0.6))
+	floater_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	floater_label.anchor_left = 0.06; floater_label.anchor_right = 0.4
 	floater_label.offset_top = 118
 	save_label = _lbl(ui, "SAVED", 18, UI_TEAL)
+	save_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	save_label.anchor_left = 1; save_label.anchor_right = 1
 	save_label.offset_left = -120; save_label.offset_right = -18
 	save_label.offset_top = 200
 	save_label.modulate.a = 0.0
 	banner_label = _lbl(ui, "", 42, UI_ACCENT)
+	banner_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	banner_label.anchor_left = 0.15; banner_label.anchor_right = 0.85
 	banner_label.offset_top = 168
 	banner_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -9665,6 +10126,8 @@ func _hud_editor_input(event: InputEvent) -> void:
 		hud_editor_overlay.accept_event()
 	elif event is InputEventMouseButton:
 		var mb := event as InputEventMouseButton
+		if mb.device == -2:
+			return
 		if mb.button_index == MOUSE_BUTTON_LEFT:
 			if mb.pressed:
 				_hud_editor_pick(mb.position)
@@ -9673,6 +10136,8 @@ func _hud_editor_input(event: InputEvent) -> void:
 			hud_editor_overlay.accept_event()
 	elif event is InputEventMouseMotion:
 		var mm := event as InputEventMouseMotion
+		if mm.device == -2:
+			return
 		if _hud_drag_id != "" and (mm.button_mask & MOUSE_BUTTON_MASK_LEFT):
 			_hud_editor_move(mm.position, vp)
 			hud_editor_overlay.accept_event()
@@ -9812,7 +10277,7 @@ func _weapon_wheel() -> void:
 	show_menu("Weapon Wheel", "Tap a weapon. FIRE button shoots, Reload tops up. Hunting animals + combat share this arsenal.", buttons)
 
 func _how_to_play() -> void:
-	show_menu("How to Play - Standard Issue v0.3",
+	show_menu("How to Play - Standard Issue v0.3.1",
 		"GROW -> dry/cure -> package/mix/craft -> sell -> reinvest. Watch heat, curfew 22:00, sleep to save.\n\nWILDLIFE: feed strays to tame pets (Bay the shepherd at the motel), hunt/harvest/cook at campfires, protected species cost fines.\nFISHING: Fish hotbar off boat/airboat/jetski (anchored) or dock/pond/swamp spots. Cast, hook the dip, reel in rhythm.\nSWAMP + AIRBOAT: Palmetto Swamp NE, Gator Gus shack + marina rent/buy airboats and jetskis, tours/charters/races.\nCRIME: carjack/hotwire/lockpick vehicles, chop shop scrubs plates, rob registers/safes, bank heist + deposit boxes.\nHOTELS: Palms Motel, Palmetto Grand, Riverside Resort - rent, stash, shower, sleep, buy as fronts.\nLOCKPICKING: rotate pick to sweet spot, turn tension, don't snap pins. Secrets hide everywhere (phone > Secrets).",
 		[{"text": "Got it - back", "fn": func() -> void: close_menu()}])
 
@@ -9906,8 +10371,21 @@ func _poll_controller(delta: float) -> void:
 				lockpick.angle = clampf(float(lockpick.angle) - 55.0 * delta, -90, 90); _lockpick_refresh()
 			if Input.is_joy_button_pressed(0, JOY_BUTTON_RIGHT_SHOULDER):
 				lockpick.angle = clampf(float(lockpick.angle) + 55.0 * delta, -90, 90); _lockpick_refresh()
-		if _pad_pressed(JOY_BUTTON_B) and not fishing.active and not lockpick.active:
-			close_menu(); phone_panel.visible = false
+		# B/Circle = Back, handled centrally in _input/_handle_back
+		if phone_panel.visible and phone_tab == "Map":
+			var pan := Vector2(Input.get_joy_axis(0, JOY_AXIS_LEFT_X), Input.get_joy_axis(0, JOY_AXIS_LEFT_Y))
+			if pan.length() > dz:
+				map_center += pan * 420.0 * delta / maxf(map_scale, 0.25)
+				_clamp_map_center()
+				if full_map_control: full_map_control.queue_redraw()
+			if Input.is_joy_button_pressed(0, JOY_BUTTON_LEFT_SHOULDER):
+				map_scale = clampf(map_scale * (1.0 - delta * 1.6), 0.25, 6.0)
+				if full_map_control: full_map_control.queue_redraw()
+			if Input.is_joy_button_pressed(0, JOY_BUTTON_RIGHT_SHOULDER):
+				map_scale = clampf(map_scale * (1.0 + delta * 1.6), 0.25, 6.0)
+				if full_map_control: full_map_control.queue_redraw()
+			if _pad_pressed(JOY_BUTTON_A):
+				_map_tap(map_center)
 		return
 	if _pad_pressed(JOY_BUTTON_A): _jump()
 	if _pad_pressed(JOY_BUTTON_X):
