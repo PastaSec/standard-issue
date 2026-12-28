@@ -151,6 +151,9 @@ var camera: Camera3D
 var sun: DirectionalLight3D
 var world_env: WorldEnvironment
 var colliders: StaticBody3D
+# v0.3.3 animal/NPC steering obstacles, registered from _add_collider()
+var obstacles := []        # {pos:Vector3, half:Vector2, rot:float, top:float, bottom:float}
+var obstacle_grid := {}    # Vector2i cell (40m) -> Array of obstacle indices
 var mats := {}
 var interactables := []    # {pos, radius, id, data}
 var businesses := []       # dicts: id,name,pos,district,open,close,keeper,stock{},prices{},kind,interior_pos
@@ -200,7 +203,7 @@ var phone_close_btn: Button
 # v0.3.2 responsive UI: panels refit to viewport, HUD hidden behind menus
 var responsive_panels := []  # {panel, frac:Vector4, off:Vector4, max_w, max_h}
 var hud_controls := []
-var hud_status_box: VBoxContainer
+var hud_status_box: Panel
 var hud_cross: Label
 var _last_vp_size := Vector2.ZERO
 # interactive map state (v0.3.1)
@@ -751,6 +754,14 @@ func _ready() -> void:
 	_build_extra_storefronts()
 	_build_traffic_and_loot()
 	_build_outdoor_equipment()
+	# v0.3.3: later builders add obstacles over earlier animal spawns; relocate
+	for a in animals:
+		if SPECIES[a.species].move in ["ground", "hop"]:
+			var rr := 0.55 * float(SPECIES[a.species].scale) + 0.25
+			a.home = _free_ground_pos(a.home, rr)
+			if _blocked_at(a.node.global_position, rr):
+				a.node.global_position = a.home
+				a.target = a.home
 	get_tree().quit_on_go_back = false  # Back handled by _handle_back stack, never accidental quit
 	_setup_controller()
 	_reset_state(false)
@@ -1161,6 +1172,95 @@ func _add_collider(pos: Vector3, size: Vector3, rot_y := 0.0) -> void:
 	cs.position = pos
 	cs.rotation.y = rot_y
 	colliders.add_child(cs)
+	_register_obstacle(pos, size, rot_y)
+
+# v0.3.3: animals/NPCs are plain Node3Ds (no physics body), so they walked
+# straight through buildings. Every solid collider also registers here as a
+# steering obstacle (spatial grid, 40m cells) and movers path around it.
+func _register_obstacle(pos: Vector3, size: Vector3, rot_y: float) -> void:
+	var top := pos.y + size.y * 0.5
+	var bottom := pos.y - size.y * 0.5
+	if pos.x > 1400.0:
+		return  # interiors: pets teleport in with the player, NPCs don't enter
+	if size.x > 90.0 or size.z > 90.0:
+		return  # ground / slabs / runways
+	if top < 0.9 or bottom > 2.2:
+		return  # pavement slabs, kerbs, roofs/awnings overhead
+	var idx := obstacles.size()
+	obstacles.append({"pos": pos, "half": Vector2(size.x, size.z) * 0.5,
+		"rot": rot_y, "top": top, "bottom": bottom})
+	var reach := Vector2(size.x, size.z).length() * 0.5 + 2.0
+	var c0 := Vector2i(floori((pos.x - reach) / 40.0), floori((pos.z - reach) / 40.0))
+	var c1 := Vector2i(floori((pos.x + reach) / 40.0), floori((pos.z + reach) / 40.0))
+	for cx in range(c0.x, c1.x + 1):
+		for cz in range(c0.y, c1.y + 1):
+			var cell := Vector2i(cx, cz)
+			if not obstacle_grid.has(cell):
+				obstacle_grid[cell] = []
+			obstacle_grid[cell].append(idx)
+
+func _blocked_at(p: Vector3, radius: float, feet_y := 0.0) -> bool:
+	var cell := Vector2i(floori(p.x / 40.0), floori(p.z / 40.0))
+	for cx in range(cell.x - 1, cell.x + 2):
+		for cz in range(cell.y - 1, cell.y + 2):
+			for idx in obstacle_grid.get(Vector2i(cx, cz), []):
+				var o: Dictionary = obstacles[idx]
+				if float(o.top) < feet_y + 0.35 or float(o.bottom) > feet_y + 1.6:
+					continue
+				var d := Vector2(p.x - o.pos.x, p.z - o.pos.z)
+				var reach: float = o.half.length() + radius
+				if d.length_squared() > reach * reach:
+					continue
+				var local := d.rotated(float(o.rot))
+				if absf(local.x) < o.half.x + radius and absf(local.y) < o.half.y + radius:
+					return true
+	return false
+
+func _in_water_area(p: Vector3) -> bool:
+	if p.x > 394.0 or p.z > 1240.0:
+		return true  # river / open water / Isla Verde shore water
+	if p.x > 282.0 and p.x < 400.0 and p.z < -160.0 and p.z > -462.0:
+		return true  # Palmetto Swamp channels
+	var pond := Vector2((p.x - 270.0) / 46.0, (p.z + 300.0) / 36.0)
+	return pond.length() < 1.0  # park pond
+
+# Pick a step toward `desired` that doesn't enter an obstacle. Tries the
+# direct step, then deflections either side (wall-following), then axis
+# slides. If already inside an obstacle (legacy spawn), any step that gets
+# out / reduces penetration is allowed so movers never stay trapped.
+func _steer_step(pos: Vector3, desired: Vector3, radius: float, feet_y := 0.0, water_only := false, home := Vector3.INF) -> Vector3:
+	if desired.length() < 0.0001:
+		return Vector3.ZERO
+	var flat := Vector3(desired.x, 0, desired.z)
+	var cur_blocked := _blocked_at(pos, radius, feet_y)
+	var angles := [0.0, 0.6, -0.6, 1.2, -1.2, 1.85, -1.85, 2.6, -2.6]
+	for ang in angles:
+		var step := flat.rotated(Vector3.UP, ang)
+		var cand := pos + step
+		if water_only and not _in_water_area(cand) and cand.distance_to(home) > 20.0:
+			continue
+		if not _blocked_at(cand, radius, feet_y):
+			return step
+		if cur_blocked and ang != 0.0:
+			# escaping: accept a deflection that at least leaves the footprint edge
+			var probe := pos + step.normalized() * 2.5
+			if not _blocked_at(probe, radius, feet_y):
+				return step
+	# axis slides as a last resort
+	for step in [Vector3(flat.x, 0, 0), Vector3(0, 0, flat.z)]:
+		if step.length() > 0.0001 and not _blocked_at(pos + step, radius, feet_y):
+			return step
+	return Vector3.ZERO
+
+func _free_ground_pos(p: Vector3, radius: float) -> Vector3:
+	if not _blocked_at(p, radius):
+		return p
+	for ring in [4.0, 8.0, 13.0, 19.0, 27.0, 38.0]:
+		for i in range(12):
+			var cand: Vector3 = p + Vector3(cos(i * TAU / 12.0), 0, sin(i * TAU / 12.0)) * float(ring)
+			if not _blocked_at(cand, radius):
+				return cand
+	return p
 
 func label3d(parent: Node, pos: Vector3, text: String, size_px := 96, color := Color.WHITE, billboard := false, rot_y := 0.0) -> Label3D:
 	# v0.3: small plaques/nameplates only. double_sided OFF so text can
@@ -2354,9 +2454,33 @@ func _fit_panel(e: Dictionary, vp_override := Vector2.ZERO) -> void:
 	p.size = Vector2(w, h)
 	p.custom_minimum_size = Vector2.ZERO
 
+func _fit_hud_header(vp_override := Vector2.ZERO) -> void:
+	# v0.3.3: header gets an explicit rect. It was a bare VBoxContainer at a
+	# position with no width; its autowrap labels' minimum width collapsed to
+	# ~1 character, so cash/day/heat rendered vertically down Ian's left edge.
+	if hud_status_box == null or not is_instance_valid(hud_status_box):
+		return
+	var vp: Vector2 = vp_override if vp_override.x > 10.0 else get_viewport().get_visible_rect().size
+	if vp.x < 10.0 or vp.y < 10.0:
+		vp = Vector2(1280, 720)
+	# End before the compass strip (starts at 33% width); cap on ultrawide.
+	var w := clampf(vp.x * 0.305, 296.0, 430.0)
+	w = minf(w, vp.x - 24.0)
+	hud_status_box.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	hud_status_box.position = Vector2(12, 10)
+	hud_status_box.size = Vector2(w, 106)
+	hud_status_box.custom_minimum_size = Vector2.ZERO
+	if hud_cash != null:
+		var rows := [[hud_cash, 6.0, 36.0], [hud_time, 43.0, 30.0], [hud_heat, 73.0, 28.0]]
+		for r in rows:
+			var l: Label = r[0]
+			l.position = Vector2(12, float(r[1]))
+			l.size = Vector2(w - 24.0, float(r[2]))
+
 func _fit_responsive_panels(vp_override := Vector2.ZERO) -> void:
 	for e in responsive_panels:
 		_fit_panel(e, vp_override)
+	_fit_hud_header(vp_override)
 	_refresh_hud_visibility()
 
 func _panel_inside_viewport(p: Control) -> bool:
@@ -2419,17 +2543,30 @@ func _build_ui() -> void:
 	add_child(ui)
 	hud_layout = _hud_default_layout()
 	_load_hud_layout_file()
-	# top-left slim status, no box (killfeed-style text with shadow)
-	var status := VBoxContainer.new()
-	hud_status_box = status
-	status.position = Vector2(18, 12)
-	status.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	ui.add_child(status)
-	hud_cash = _lbl(status, "$120", 24, Color(0.55, 1, 0.6))
-	hud_time = _lbl(status, "Day 1  08:00", 18)
-	hud_heat = _lbl(status, "Heat 0", 17, Color(1, 0.75, 0.5))
+	# top-left status header: compact dark-glass card, explicit width via
+	# _fit_hud_header() (v0.3.3 — bare VBox + autowrap collapsed to 1 char wide)
+	var status_panel := Panel.new()
+	hud_status_box = status_panel
+	status_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var status_sb := _style(Color(0.03, 0.07, 0.09, 0.62), Color(UI_ACCENT, 0.35), 12, 1)
+	status_sb.content_margin_left = 12; status_sb.content_margin_right = 12
+	status_sb.content_margin_top = 7; status_sb.content_margin_bottom = 7
+	status_sb.shadow_size = 0
+	status_panel.add_theme_stylebox_override("panel", status_sb)
+	ui.add_child(status_panel)
+	hud_cash = _lbl(status_panel, "$120  (bank $0)", 24, Color(0.55, 1, 0.6))
+	hud_time = _lbl(status_panel, "Day 1 08:00 Street Rat | Clear", 18)
+	hud_heat = _lbl(status_panel, "Heat 0", 17, Color(1, 0.75, 0.5))
 	for l in [hud_cash, hud_time, hud_heat]:
 		l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		# Header rows are single-line: never autowrap (collapse), ellipsise if
+		# a narrow viewport / large UI scale squeezes the card.
+		l.autowrap_mode = TextServer.AUTOWRAP_OFF
+		l.clip_text = true
+		l.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		l.custom_minimum_size = Vector2(0, 0)
+		l.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	_fit_hud_header()
 	# compass top-centre with degree ticks; slim objective under it
 	compass = CompassControl.new()
 	compass.game = self
@@ -2441,11 +2578,14 @@ func _build_ui() -> void:
 	hud_objective.anchor_left = 0.3; hud_objective.anchor_right = 0.7
 	hud_objective.offset_top = 46
 	hud_objective.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hud_objective.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART  # explicit 40% anchor width
 	hud_objective.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	hud_district = _lbl(ui, "", 32, UI_ACCENT)
 	hud_district.anchor_left = 0.2; hud_district.anchor_right = 0.8
 	hud_district.offset_top = 104
 	hud_district.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hud_district.autowrap_mode = TextServer.AUTOWRAP_OFF  # district names are short, 60% anchor width
+	hud_district.clip_text = true
 	hud_district.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	# toast = slim killfeed text upper-left, no box
 	hud_toast = _lbl(ui, "", 20, Color(0.8, 1, 0.88))
@@ -2458,6 +2598,7 @@ func _build_ui() -> void:
 	hud_prompt.anchor_left = 0.3; hud_prompt.anchor_right = 0.7
 	hud_prompt.anchor_top = 0.6; hud_prompt.anchor_bottom = 0.6
 	hud_prompt.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hud_prompt.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART  # explicit 40% anchor width
 	hud_prompt.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var cross := _lbl(ui, "+", 24, Color(1, 1, 1, 0.85))
 	hud_cross = cross
@@ -2596,7 +2737,7 @@ func _build_start_panel() -> void:
 	sscroll.add_child(v)
 	var title := _lbl(v, "STANDARD ISSUE", 46, UI_ACCENT)
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	var sub := _lbl(v, "PALMETTO FLATS, FLORIDA - v0.3.2\nGraphics overhaul, visible plants, buyable equipment. Animals, swamp, heists, secrets.", 19, UI_TEAL)
+	var sub := _lbl(v, "PALMETTO FLATS, FLORIDA - v0.3.3\nGraphics overhaul, visible plants, buyable equipment. Animals, swamp, heists, secrets.", 19, UI_TEAL)
 	sub.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	var controls := _lbl(v, "Left stick move (edge = sprint) - drag right to look - round icon buttons do the labelled thing. Controller supported. Settings > HUD Preset Editor to drag/resize buttons.\nGrow -> dry/cure -> package/mix -> sell -> reinvest. Curfew 22:00. Sleep to save.", 17, Color(0.85, 0.9, 0.85))
@@ -2628,7 +2769,7 @@ func _build_start_panel() -> void:
 		_reset_state(true)
 		_refresh_all_ui()
 		toast("Fresh start. $120, seeds in pocket, motel room waiting."))
-	_lbl(v, "v0.3.2 - Startup scaling fix: panels centred and clamped on every screen, no clipped text, HUD hidden behind menus. Back button + interactive map. Procedural textures, real lighting/shadows, detailed buildings/interiors, visible grow plants + equipment catalogue. Landscape locked.", 15, Color(0.7, 0.75, 0.7)).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_lbl(v, "v0.3.3 - HUD header fixed (no vertical text), animals/NPCs path around buildings. Startup scaling, Back button + interactive map. Procedural textures, real lighting/shadows, detailed buildings/interiors, visible grow plants + equipment catalogue. Landscape locked.", 15, Color(0.7, 0.75, 0.7)).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 
 func _build_pause_panel() -> void:
 	pause_panel = _panel(ui, Vector4(0.3, 0.12, 0.7, 0.88), Vector4.ZERO)
@@ -3613,8 +3754,12 @@ func _move_npc(node: Node3D, target: Vector3, speed: float, delta: float) -> boo
 	to.y = 0
 	if to.length() < 1.2:
 		return true
-	node.global_position = pos + to.normalized() * speed * delta
-	node.rotation.y = atan2(to.x, to.z)
+	# v0.3.3: path around buildings/props/vehicles instead of through them
+	var step := _steer_step(pos, to.normalized() * speed * delta, 0.45)
+	if step.length() < 0.0001:
+		return false  # boxed in this frame; caller timers pick a new target
+	node.global_position = pos + step
+	node.rotation.y = atan2(step.x, step.z)
 	return false
 
 func _update_npcs(delta: float) -> void:
@@ -6429,6 +6574,7 @@ func _autotest() -> void:
 	_toggle_phone()
 	_autotest_back_and_map()
 	_autotest_responsive()
+	_autotest_animal_collision()
 	_autotest_equipment()
 	print("AUTOTEST_OK counts=", counts)
 	get_tree().quit()
@@ -6452,6 +6598,15 @@ func _autotest_responsive() -> void:
 				assert(r.end.x <= vp.x + 1.0 and r.end.y <= vp.y + 1.0, "panel clipped %s %s" % [vp, r])
 			var sc := start_panel.position.x + start_panel.size.x * 0.5
 			assert(absf(sc - vp.x * 0.5) <= vp.x * 0.02, "start not centred %s cx=%f" % [vp, sc])
+			# v0.3.3 header regression: wide, short, top-left, clear of compass
+			var hr := Rect2(hud_status_box.position, hud_status_box.size)
+			assert(hr.size.x > 200.0, "header collapsed %s %s" % [vp, hr])
+			assert(hr.size.y > 60.0 and hr.size.y < 160.0, "header height insane %s %s" % [vp, hr])
+			assert(hr.position.x >= 0.0 and hr.position.y >= 0.0 and hr.end.x <= vp.x * 0.34 + 24.0,
+				"header overlaps compass %s %s" % [vp, hr])
+			for l in [hud_cash, hud_time, hud_heat]:
+				assert(l.autowrap_mode == TextServer.AUTOWRAP_OFF, "header label autowraps")
+			assert(hr.size.x - 24.0 > 200.0, "header text column narrow %s" % hr)
 	# HUD hidden behind start screen, visible in game
 	for p in panels:
 		p.visible = false
@@ -6468,6 +6623,63 @@ func _autotest_responsive() -> void:
 		" phone=", phone_panel.get_combined_minimum_size(),
 		" menu=", menu_panel.get_combined_minimum_size(),
 		" pause=", pause_panel.get_combined_minimum_size())
+
+func _autotest_animal_collision() -> void:
+	# v0.3.3: ground animal steered at the motel building must never enter it.
+	# Motel solid box: centre (-330,330), 40x18 footprint.
+	_start_game()
+	var dog: Dictionary = {}
+	for a in animals:
+		if a.species == "dog" and not a.pet:
+			dog = a
+			break
+	assert(not dog.is_empty())
+	var saved := {"pos": dog.node.global_position, "home": dog.home, "target": dog.target,
+		"timer": dog.timer, "bond": dog.bond}
+	dog.bond = 90.0  # no fleeing
+	dog.home = _free_ground_pos(Vector3(-290, 0, 388), 0.72)
+	dog.node.global_position = Vector3(-330, 0, 356)  # south of motel, heading north into it
+	dog.target = Vector3(-330, 0, 300)                # straight through the building
+	dog.timer = 999.0
+	player.global_position = Vector3(-300, 2, 380)
+	var entered := false
+	var min_z := 999.0
+	for i in range(600):  # 10 simulated seconds at 60fps
+		_update_wildlife(1.0 / 60.0)
+		var p: Vector3 = dog.node.global_position
+		min_z = minf(min_z, p.z)
+		if absf(p.x + 330.0) < 20.0 and absf(p.z - 330.0) < 9.0:
+			entered = true
+	assert(not entered, "dog entered motel footprint, pos=%s" % dog.node.global_position)
+	assert(_blocked_at(Vector3(-330, 0, 330), 0.7), "motel centre should register blocked")
+	assert(not _blocked_at(Vector3(-330, 0, 356), 0.7), "motel forecourt should be free")
+	# spawn safety: no ground/hop animal home inside an obstacle
+	for a in animals:
+		if SPECIES[a.species].move in ["ground", "hop"] and not a.pet:
+			assert(not _blocked_at(a.home, 0.5), "animal spawned in building: %s %s" % [a.species, a.home])
+	# pet follow through a door: player teleports inside, pet rejoins inside
+	dog.pet = true
+	dog.pet_name = "Testdog"
+	dog.command = "follow"
+	if not pets.has(dog):
+		pets.append(dog)
+	player.global_position = room_interiors.motel_room.spawn
+	_update_pet(dog, 0.016, 999.0)
+	assert(dog.node.global_position.x > 1500.0, "pet did not follow through door")
+	dog.pet = false
+	pets.erase(dog)
+	# bird above roofline is exempt; swimmer stays in water
+	assert(not _blocked_at(Vector3(-330, 20, 330), 0.5, 20.0), "bird over roof blocked")
+	assert(_in_water_area(Vector3(420, 0, 0)) and not _in_water_area(Vector3(-330, 0, 356)))
+	# restore
+	dog.node.global_position = saved.pos
+	dog.home = saved.home
+	dog.target = saved.target
+	dog.timer = saved.timer
+	dog.bond = saved.bond
+	player.global_position = Vector3(-330, 2, 366)
+	print("AUTOTEST_ANIMAL_COLLISION_OK obstacles=", obstacles.size(), " dog_min_z=", snappedf(min_z, 0.1),
+		" dog_end=", dog.node.global_position)
 
 func _autotest_back_and_map() -> void:
 	# v0.3.1: close button + universal Back stack + interactive map
@@ -7235,6 +7447,8 @@ func _animal_model(species: String) -> Dictionary:
 
 func _spawn_animal(species: String, home: Vector3, display_name := "") -> Dictionary:
 	var def: Dictionary = SPECIES[species]
+	if def.move in ["ground", "hop"]:
+		home = _free_ground_pos(home, 0.55 * float(def.scale) + 0.25)  # never spawn inside a building
 	var built := _animal_model(species)
 	var node: Node3D = built.node
 	node.position = home
@@ -7248,7 +7462,7 @@ func _spawn_animal(species: String, home: Vector3, display_name := "") -> Dictio
 		"state": "wander", "timer": rng.randf_range(1, 5), "phase": rng.randf() * TAU,
 		"bond": 0.0, "pet": false, "pet_name": "", "hunger": 80.0, "training": 0, "command": "follow",
 		"dead": false, "harvested": false, "respawn_day": 0, "bite_t": 0.0, "label": label,
-		"quality": rng.randf_range(55, 95), "fetch_t": 0.0, "unconscious": 0.0}
+		"quality": rng.randf_range(55, 95), "fetch_t": 0.0, "unconscious": 0.0, "stuck_t": 0.0}
 	animals.append(a)
 	return a
 
@@ -7454,23 +7668,42 @@ func _update_wildlife(delta: float) -> void:
 				target.z = a.home.z
 			elif def.move == "swim":
 				target.y = 0.12
+			if def.move in ["ground", "hop"]:
+				target = _free_ground_pos(target, 0.55 * float(def.scale) + 0.25)
 			a.target = target
-		# ---- movement
+		# ---- movement (v0.3.3: steer around buildings/props/vehicles/trees;
+		# wall lizards climb deliberately, birds fly over roofs, swimmers stay wet)
 		var to := target - node.global_position
 		if def.move == "ground" or def.move == "hop":
 			to.y = 0
 		if to.length() > 0.6:
 			var step := to.normalized() * speed * delta
+			var radius := 0.55 * float(def.scale) + 0.25
+			if def.move in ["ground", "hop"]:
+				step = _steer_step(node.global_position, step, radius)
+			elif def.move == "swim":
+				step = _steer_step(node.global_position, step, radius, 0.0, true, a.home)
+			elif def.move == "fly" and node.global_position.y < 14.0:
+				# below roofline: avoid facades, or climb over them
+				var flat_step := _steer_step(node.global_position, Vector3(step.x, 0, step.z),
+					radius, node.global_position.y)
+				if flat_step.length() < 0.0001:
+					step = Vector3(0, speed * delta, 0)  # climb
+				else:
+					step = Vector3(flat_step.x, step.y, flat_step.z)
+			# move == "wall": intentional wall climbing, no steering
 			if def.move == "hop":
-				step.y = absf(sin(float(a.phase) * 2.2)) * delta * 3.2
-				node.global_position.y = maxf(0.0, node.global_position.y + step.y - delta * 2.4)
+				var hop_y := absf(sin(float(a.phase) * 2.2)) * delta * 3.2
+				node.global_position.y = maxf(0.0, node.global_position.y + hop_y - delta * 2.4)
 				step.y = 0
 			node.global_position += step
-			if def.move in ["ground", "hop", "swim"] and not (def.move == "hop"):
+			if def.move in ["ground", "swim"]:
 				node.global_position.y = 0.12 if def.move == "swim" else 0.0
-			var flat := Vector3(to.x, 0, to.z)
-			if flat.length() > 0.2:
+			var flat := Vector3(step.x, 0, step.z)
+			if flat.length() > 0.001:
 				node.rotation.y = lerp_angle(node.rotation.y, atan2(-flat.x, -flat.z), delta * 5.0)
+			elif def.move in ["ground", "hop", "swim"]:
+				a.timer = minf(float(a.timer), 0.4)  # boxed in: pick a new target soon
 		# bobbing for swimmers/flyers
 		if def.move == "swim":
 			node.position.y = 0.12 + sin(float(a.phase) * 1.3) * 0.08
@@ -7522,8 +7755,21 @@ func _update_pet(a: Dictionary, delta: float, dist: float) -> void:
 	var to := target - node.global_position
 	to.y = 0
 	if to.length() > 2.6:
-		node.global_position += to.normalized() * speed * delta
-		node.rotation.y = lerp_angle(node.rotation.y, atan2(-to.x, -to.z), delta * 6.0)
+		var step := to.normalized() * speed * delta
+		if def.move in ["ground", "hop", "swim"]:
+			step = _steer_step(node.global_position, step, 0.55 * float(def.scale) + 0.25)
+		if step.length() < 0.0001:
+			# stuck behind a wall/fence: brief struggle, then rejoin the player
+			# beside them (door transitions already teleport pets inside)
+			a.stuck_t = float(a.get("stuck_t", 0.0)) + delta
+			if float(a.stuck_t) > 2.5:
+				a.stuck_t = 0.0
+				node.global_position = _free_ground_pos(
+					player.global_position + Vector3(2.2, 0, 2.2), 0.7)
+		else:
+			a.stuck_t = 0.0
+			node.global_position += step
+			node.rotation.y = lerp_angle(node.rotation.y, atan2(-step.x, -step.z), delta * 6.0)
 	node.global_position.y = 0.9 if def.move == "fly" else 0.0
 	if def.move == "fly":
 		node.global_position.y = 2.2 + sin(float(a.phase) * 2.0) * 0.4
@@ -9892,6 +10138,28 @@ func _screenshot_wildlife(mode: String) -> void:
 		"motel_ext":
 			player.global_position = Vector3(-316, 2.4, 364)
 			yaw = 0.42; pitch = -0.03; time_hours = 11.0
+		"animal_nav", "hud_header":
+			# v0.3.3: dog steering around the motel + fixed HUD header
+			time_hours = 11.0
+			for a in animals:
+				if a.species == "dog" and not a.pet:
+					a.bond = 90.0
+					a.home = Vector3(-330, 0, 368)
+					a.node.global_position = Vector3(-344, 0, 352)
+					a.target = Vector3(-316, 0, 352)
+					a.timer = 999.0
+					break
+			for a in animals:
+				if a.species == "cat" and not a.pet:
+					a.bond = 90.0
+					a.home = Vector3(-330, 0, 368)
+					a.node.global_position = Vector3(-336, 0, 347)
+					a.target = Vector3(-320, 0, 347)
+					a.timer = 999.0
+					break
+			player.global_position = Vector3(-330, 2.2, 372)
+			yaw = 0.0; pitch = -0.06
+			_update_hud()
 		"vehicle":
 			_car(self, Vector3(-330, 0, 352), "red", false)
 			_car(self, Vector3(-339, 0, 352), "teal", false)
@@ -9952,9 +10220,11 @@ func _build_feedback_ui() -> void:
 	ui.add_child(vignette)
 	floater_label = _lbl(ui, "", 30, Color(0.55, 1, 0.6))
 	floater_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	floater_label.autowrap_mode = TextServer.AUTOWRAP_OFF
 	floater_label.anchor_left = 0.06; floater_label.anchor_right = 0.4
 	floater_label.offset_top = 118
 	save_label = _lbl(ui, "SAVED", 18, UI_TEAL)
+	save_label.autowrap_mode = TextServer.AUTOWRAP_OFF
 	save_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	save_label.anchor_left = 1; save_label.anchor_right = 1
 	save_label.offset_left = -120; save_label.offset_right = -18
@@ -9964,12 +10234,15 @@ func _build_feedback_ui() -> void:
 	banner_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	banner_label.anchor_left = 0.15; banner_label.anchor_right = 0.85
 	banner_label.offset_top = 168
+	banner_label.autowrap_mode = TextServer.AUTOWRAP_OFF
+	banner_label.clip_text = true
 	banner_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	banner_label.modulate.a = 0.0
 	fps_label = _lbl(ui, "", 20, Color(0.7, 1, 0.8))
 	fps_label.anchor_left = 1; fps_label.anchor_right = 1
 	fps_label.offset_left = -170; fps_label.offset_right = -18
 	fps_label.offset_top = 238
+	fps_label.autowrap_mode = TextServer.AUTOWRAP_OFF
 	fps_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	fps_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	fps_label.visible = false
