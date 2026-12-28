@@ -197,6 +197,12 @@ var joy_base: Control
 var joy_knob: Control
 var phone_tab := "Messages"
 var phone_close_btn: Button
+# v0.3.2 responsive UI: panels refit to viewport, HUD hidden behind menus
+var responsive_panels := []  # {panel, frac:Vector4, off:Vector4, max_w, max_h}
+var hud_controls := []
+var hud_status_box: VBoxContainer
+var hud_cross: Label
+var _last_vp_size := Vector2.ZERO
 # interactive map state (v0.3.1)
 var map_filters := {"businesses": true, "customers": true, "properties": true, "vehicles": false, "secrets": true, "territory": false, "animals": false}
 var map_center := Vector2.ZERO
@@ -2260,6 +2266,15 @@ func _lbl(parent: Node, text: String, size_px := 22, color := Color.WHITE) -> La
 	l.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.85))
 	l.add_theme_constant_override("shadow_offset_x", 2)
 	l.add_theme_constant_override("shadow_offset_y", 2)
+	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	# NOTE: clip_text=true collapses autowrap label height in containers
+	l.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	if parent is HBoxContainer:
+		# Row labels must not wrap to dozens of lines at minimum width
+		# (that inflated the phone panel to 2122px tall in autotest).
+		l.autowrap_mode = TextServer.AUTOWRAP_OFF
+		l.clip_text = true
+		l.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	parent.add_child(l)
 	return l
 
@@ -2268,6 +2283,9 @@ func _btn(parent: Node, text: String, size_px := 24) -> Button:
 	b.text = text
 	b.add_theme_font_size_override("font_size", maxi(20, int(size_px * 1.05)))
 	b.custom_minimum_size.y = maxf(b.custom_minimum_size.y, 64.0)
+	b.clip_text = true
+	b.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	b.add_theme_color_override("font_color", Color(0.96, 0.97, 0.94))
 	b.add_theme_color_override("font_hover_color", Color.WHITE)
 	b.add_theme_color_override("font_pressed_color", Color(0.08, 0.1, 0.1))
@@ -2293,13 +2311,83 @@ func _btn(parent: Node, text: String, size_px := 24) -> Button:
 
 func _panel(parent: Node, anchors: Vector4, offsets: Vector4) -> PanelContainer:
 	var p := PanelContainer.new()
-	p.anchor_left = anchors.x; p.anchor_top = anchors.y
-	p.anchor_right = anchors.z; p.anchor_bottom = anchors.w
-	p.offset_left = offsets.x; p.offset_top = offsets.y
-	p.offset_right = offsets.z; p.offset_bottom = offsets.w
+	p.clip_contents = true
 	p.add_theme_stylebox_override("panel", _style(UI_PANEL, Color(UI_ACCENT, 0.75), 22, 2))
 	parent.add_child(p)
+	# v0.3.2: do NOT rely on anchors alone. A PanelContainer grows past its
+	# anchor rect to fit child minimum sizes (long unwrapped labels), which
+	# pushed the start panel off Ian's Galaxy screen. Register the intended
+	# fractional rect + caps; _fit_responsive_panels() pins an explicit rect
+	# inside the viewport, centred, on every resize / UI-scale change.
+	responsive_panels.append({"panel": p, "frac": anchors, "off": offsets})
+	_fit_panel(responsive_panels[responsive_panels.size() - 1])
 	return p
+
+func _fit_panel(e: Dictionary, vp_override := Vector2.ZERO) -> void:
+	var p: PanelContainer = e.panel
+	if not is_instance_valid(p):
+		return
+	var vp: Vector2 = vp_override if vp_override.x > 10.0 else get_viewport().get_visible_rect().size
+	if vp.x < 10.0 or vp.y < 10.0:
+		vp = Vector2(1280, 720)
+	var f: Vector4 = e.frac
+	var off: Vector4 = e.off
+	var margin := 10.0
+	# intended rect from fractions (+ pixel offsets, e.g. HUD editor height)
+	var x0 := f.x * vp.x + off.x
+	var y0 := f.y * vp.y + off.y
+	var x1 := f.z * vp.x + off.z
+	var y1 := f.w * vp.y + off.w
+	if y1 - y0 < 40.0:
+		y1 = y0 + maxf(40.0, off.w)
+	# cap panel size so ultrawide aspects get a centred card, not a slab
+	var max_w := minf(vp.x - margin * 2.0, 980.0)
+	var max_h := vp.y - margin * 2.0
+	var w := clampf(x1 - x0, 280.0, max_w)
+	var h := clampf(y1 - y0, 120.0, max_h)
+	# centre horizontally on the intended rect centre; clamp fully on-screen
+	var cx := (x0 + x1) * 0.5
+	var px := clampf(cx - w * 0.5, margin, maxf(margin, vp.x - w - margin))
+	var py := clampf(y0, margin, maxf(margin, vp.y - h - margin))
+	p.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	p.position = Vector2(px, py)
+	p.size = Vector2(w, h)
+	p.custom_minimum_size = Vector2.ZERO
+
+func _fit_responsive_panels(vp_override := Vector2.ZERO) -> void:
+	for e in responsive_panels:
+		_fit_panel(e, vp_override)
+	_refresh_hud_visibility()
+
+func _panel_inside_viewport(p: Control) -> bool:
+	var vp := get_viewport().get_visible_rect().size
+	var r := p.get_global_rect()
+	return r.position.x >= -1.0 and r.position.y >= -1.0 and r.end.x <= vp.x + 1.0 and r.end.y <= vp.y + 1.0
+
+func _refresh_hud_visibility() -> void:
+	# No joystick/HUD bleed-through behind start/pause/phone/shop/editor menus.
+	# HUD editor is the exception: the buttons ARE the thing being edited.
+	var menu_open := false
+	for p in [start_panel, pause_panel, phone_panel, menu_panel]:
+		if p != null and is_instance_valid(p) and p.visible:
+			menu_open = true
+	if fish_panel != null and is_instance_valid(fish_panel) and fish_panel.visible:
+		menu_open = true
+	if timing_panel != null and is_instance_valid(timing_panel) and timing_panel.visible:
+		menu_open = true
+	if lock_panel != null and is_instance_valid(lock_panel) and lock_panel.visible:
+		menu_open = true
+	var show := started and (not menu_open or hud_editing)
+	for c in hud_controls:
+		if c != null and is_instance_valid(c):
+			if c == btn_interact and show and not hud_editing:
+				continue  # interact show/hide owned by prompt logic in-game
+			c.visible = show
+
+
+func _on_viewport_resized() -> void:
+	_apply_hud_layout()
+	_fit_responsive_panels()
 
 func _hud_default_layout() -> Dictionary:
 	return {
@@ -2333,6 +2421,7 @@ func _build_ui() -> void:
 	_load_hud_layout_file()
 	# top-left slim status, no box (killfeed-style text with shadow)
 	var status := VBoxContainer.new()
+	hud_status_box = status
 	status.position = Vector2(18, 12)
 	status.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	ui.add_child(status)
@@ -2371,9 +2460,12 @@ func _build_ui() -> void:
 	hud_prompt.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	hud_prompt.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var cross := _lbl(ui, "+", 24, Color(1, 1, 1, 0.85))
+	hud_cross = cross
 	cross.anchor_left = 0.5; cross.anchor_right = 0.5; cross.anchor_top = 0.5; cross.anchor_bottom = 0.5
 	cross.offset_left = -8; cross.offset_top = -15
 	cross.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	cross.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	cross.autowrap_mode = TextServer.AUTOWRAP_OFF
 	# circular minimap top-right
 	minimap = MapControl.new()
 	minimap.game = self
@@ -2468,12 +2560,18 @@ func _build_ui() -> void:
 	weapon_card.offset_left = 48; weapon_card.offset_right = 298
 	weapon_card.offset_top = -86; weapon_card.offset_bottom = -18
 	ui.add_child(weapon_card)
+	hud_controls = [hud_status_box, compass, hud_objective, hud_district, hud_toast,
+		hud_prompt, hud_cross, minimap, joy_base, hud_health, hud_stamina,
+		hotbar_box, weapon_card]
+	for id in hud_buttons.keys():
+		hud_controls.append(hud_buttons[id])
 	# panels
 	_build_start_panel()
 	_build_pause_panel()
 	_build_phone_panel()
 	menu_panel = _panel(ui, Vector4(0.24, 0.06, 0.76, 0.94), Vector4.ZERO)
 	var scroll := ScrollContainer.new()
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	menu_panel.add_child(scroll)
 	menu_box = VBoxContainer.new()
 	menu_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -2483,50 +2581,64 @@ func _build_ui() -> void:
 	_build_feedback_ui()
 	_build_hud_editor()
 	_apply_hud_layout()
-	get_viewport().size_changed.connect(_apply_hud_layout)
+	get_viewport().size_changed.connect(_on_viewport_resized)
+	_fit_responsive_panels()
 
 func _build_start_panel() -> void:
 	start_panel = _panel(ui, Vector4(0.23, 0.03, 0.77, 0.97), Vector4.ZERO)
+	var sscroll := ScrollContainer.new()
+	sscroll.name = "StartScroll"
+	sscroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	start_panel.add_child(sscroll)
 	var v := VBoxContainer.new()
-	v.add_theme_constant_override("separation", 10)
-	start_panel.add_child(v)
-	var title := _lbl(v, "STANDARD ISSUE", 54, UI_ACCENT)
+	v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	v.add_theme_constant_override("separation", 7)
+	sscroll.add_child(v)
+	var title := _lbl(v, "STANDARD ISSUE", 46, UI_ACCENT)
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	var sub := _lbl(v, "PALMETTO FLATS, FLORIDA - v0.3.1\nGraphics overhaul, visible plants, buyable equipment. Animals, swamp, heists, secrets.", 22, UI_TEAL)
+	var sub := _lbl(v, "PALMETTO FLATS, FLORIDA - v0.3.2\nGraphics overhaul, visible plants, buyable equipment. Animals, swamp, heists, secrets.", 19, UI_TEAL)
 	sub.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	var controls := _lbl(v, "Left stick move (edge = sprint) - drag right to look - round icon buttons do the labelled thing. Controller supported. Settings > HUD Preset Editor to drag/resize buttons.\nGrow -> dry/cure -> package/mix -> sell -> reinvest. Curfew 22:00. Sleep to save.", 20, Color(0.85, 0.9, 0.85))
+	var controls := _lbl(v, "Left stick move (edge = sprint) - drag right to look - round icon buttons do the labelled thing. Controller supported. Settings > HUD Preset Editor to drag/resize buttons.\nGrow -> dry/cure -> package/mix -> sell -> reinvest. Curfew 22:00. Sleep to save.", 17, Color(0.85, 0.9, 0.85))
 	controls.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	controls.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	var play := _btn(v, "\u25b6 PLAY", 36)
-	play.custom_minimum_size = Vector2(0, 76)
+	play.custom_minimum_size = Vector2(0, 68)
 	play.pressed.connect(_start_game)
-	var cont := _btn(v, "Continue (load save)", 24)
+	var cont := _btn(v, "Continue (load save)", 22)
+	cont.custom_minimum_size.y = 54
 	cont.pressed.connect(func() -> void:
 		if FileAccess.file_exists(SAVE_PATH):
 			_load_game()
 			_refresh_all_ui()
 		_start_game())
-	var how := _btn(v, "How to Play", 24)
+	var how := _btn(v, "How to Play", 22)
+	how.custom_minimum_size.y = 54
 	how.pressed.connect(func() -> void: _how_to_play())
-	var setb := _btn(v, "Settings (UI scale / opacity / handedness)", 22)
+	var setb := _btn(v, "Settings (UI scale / opacity / handedness)", 20)
+	setb.custom_minimum_size.y = 54
 	setb.pressed.connect(func() -> void:
 		phone_tab = "Settings"
 		phone_panel.visible = true
 		phone_panel.move_to_front()
 		_refresh_phone())
-	var newg := _btn(v, "New Game (wipe save)", 22)
+	var newg := _btn(v, "New Game (wipe save)", 20)
+	newg.custom_minimum_size.y = 54
 	newg.pressed.connect(func() -> void:
 		_reset_state(true)
 		_refresh_all_ui()
 		toast("Fresh start. $120, seeds in pocket, motel room waiting."))
-	_lbl(v, "v0.3.1 - Back button + interactive map. Procedural textures, real lighting/shadows, detailed buildings/interiors, visible grow plants + equipment catalogue. Landscape locked.", 17, Color(0.7, 0.75, 0.7)).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_lbl(v, "v0.3.2 - Startup scaling fix: panels centred and clamped on every screen, no clipped text, HUD hidden behind menus. Back button + interactive map. Procedural textures, real lighting/shadows, detailed buildings/interiors, visible grow plants + equipment catalogue. Landscape locked.", 15, Color(0.7, 0.75, 0.7)).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 
 func _build_pause_panel() -> void:
 	pause_panel = _panel(ui, Vector4(0.3, 0.12, 0.7, 0.88), Vector4.ZERO)
+	var pscroll := ScrollContainer.new()
+	pscroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	pause_panel.add_child(pscroll)
 	var v := VBoxContainer.new()
+	v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	v.add_theme_constant_override("separation", 10)
-	pause_panel.add_child(v)
+	pscroll.add_child(v)
 	_lbl(v, "PAUSED", 40, Color(0.55, 1, 0.65)).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	var resume := _btn(v, "Resume", 28)
 	resume.pressed.connect(_toggle_pause)
@@ -2564,27 +2676,29 @@ func _build_phone_panel() -> void:
 	var header := HBoxContainer.new()
 	header.add_theme_constant_override("separation", 10)
 	v.add_child(header)
-	phone_title = _lbl(header, "PHONE", 28, UI_ACCENT)
+	phone_title = _lbl(header, "PHONE", 24, UI_ACCENT)
 	phone_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	phone_close_btn = _btn(header, "\u2715 Close", 26)
-	phone_close_btn.custom_minimum_size = Vector2(190, 66)
+	phone_close_btn.custom_minimum_size = Vector2(150, 60)
+	phone_close_btn.size_flags_horizontal = Control.SIZE_SHRINK_END
 	phone_close_btn.pressed.connect(_close_phone)
 	var tabs := GridContainer.new()
 	tabs.columns = 5
-	tabs.add_theme_constant_override("h_separation", 6)
-	tabs.add_theme_constant_override("v_separation", 6)
+	tabs.add_theme_constant_override("h_separation", 4)
+	tabs.add_theme_constant_override("v_separation", 4)
 	v.add_child(tabs)
 	var apps := [["Messages", "\u2709"], ["Map", "\u25a3"], ["Products", "\u25c6"], ["Money", "$"],
 		["Science", "\u2697"], ["Equipment", "\u2692"], ["Wildlife", "\u2766"], ["Skills", "\u2605"], ["Secrets", "?"], ["Settings", "\u2699"]]
 	for app in apps:
-		var tb := _btn(tabs, app[1] + " " + app[0], 17)
-		tb.custom_minimum_size = Vector2(0, 48)
+		var tb := _btn(tabs, app[1] + " " + app[0], 15)
+		tb.custom_minimum_size = Vector2(0, 44)
 		tb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		var tab_name: String = app[0]
 		tb.pressed.connect(func() -> void:
 			phone_tab = tab_name
 			_refresh_phone())
 	var scroll := ScrollContainer.new()
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	v.add_child(scroll)
 	phone_content = VBoxContainer.new()
@@ -2599,6 +2713,10 @@ func _build_phone_panel() -> void:
 func _show_start() -> void:
 	start_panel.visible = true
 	started = false
+	var sc := start_panel.find_child("StartScroll", false, false) as ScrollContainer
+	if sc:
+		sc.set_deferred("scroll_vertical", 0)
+	_fit_responsive_panels()
 
 func _start_game() -> void:
 	start_panel.visible = false
@@ -3070,6 +3188,11 @@ func _crash_plane() -> void:
 
 # ---------------------------------------------------------------- main loop
 func _process(delta: float) -> void:
+	var _vps := get_viewport().get_visible_rect().size
+	if _vps != _last_vp_size and _vps.x > 10.0:
+		_last_vp_size = _vps
+		_fit_responsive_panels()
+	_refresh_hud_visibility()
 	if toast_timer > 0.0:
 		toast_timer -= delta
 		if toast_timer <= 0.0:
@@ -5154,7 +5277,8 @@ func _refresh_phone() -> void:
 			var map := MapControl.new()
 			map.game = self
 			map.full = true
-			map.custom_minimum_size = Vector2(760, 168)
+			map.custom_minimum_size = Vector2(0, 168)  # v0.3.2: fixed 760 min forced phone panel off-screen
+			map.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 			phone_content.add_child(map)
 			full_map_control = map
 			if map_scale <= 0.0:
@@ -6304,10 +6428,46 @@ func _autotest() -> void:
 		_refresh_phone()
 	_toggle_phone()
 	_autotest_back_and_map()
+	_autotest_responsive()
 	_autotest_equipment()
 	print("AUTOTEST_OK counts=", counts)
 	get_tree().quit()
 
+
+func _autotest_responsive() -> void:
+	# v0.3.2: panels inside viewport + start centred at many aspects/UI scales.
+	# Simulated visible-rect sizes: stretch=canvas_items/expand, base 1280x720,
+	# so visible width = 720*aspect, divided by UI content_scale_factor.
+	var aspects := [2400.0/1080.0, 2340.0/1080.0, 1920.0/1080.0, 2560.0/1080.0, 1280.0/720.0]
+	var panels := [start_panel, pause_panel, phone_panel, menu_panel]
+	for p in panels:
+		p.visible = true
+	for aspect in aspects:
+		for ui_scale in [0.75, 1.0, 1.35]:
+			var vp: Vector2 = Vector2(720.0 * aspect, 720.0) / ui_scale
+			_fit_responsive_panels(vp)
+			for p in panels:
+				var r := Rect2(p.position, p.size)
+				assert(r.position.x >= 0.0 and r.position.y >= 0.0, "panel off top-left %s %s" % [vp, r])
+				assert(r.end.x <= vp.x + 1.0 and r.end.y <= vp.y + 1.0, "panel clipped %s %s" % [vp, r])
+			var sc := start_panel.position.x + start_panel.size.x * 0.5
+			assert(absf(sc - vp.x * 0.5) <= vp.x * 0.02, "start not centred %s cx=%f" % [vp, sc])
+	# HUD hidden behind start screen, visible in game
+	for p in panels:
+		p.visible = false
+	_show_start()
+	_refresh_hud_visibility()
+	assert(not joy_base.visible and not minimap.visible, "HUD bleed-through on start screen")
+	start_panel.visible = false
+	_start_game()
+	_refresh_hud_visibility()
+	assert(joy_base.visible and minimap.visible, "HUD missing in game")
+	_fit_responsive_panels()
+	print("AUTOTEST_RESPONSIVE_OK aspects=5 scales=3 panels=", panels.size(),
+		" mins start=", start_panel.get_combined_minimum_size(),
+		" phone=", phone_panel.get_combined_minimum_size(),
+		" menu=", menu_panel.get_combined_minimum_size(),
+		" pause=", pause_panel.get_combined_minimum_size())
 
 func _autotest_back_and_map() -> void:
 	# v0.3.1: close button + universal Back stack + interactive map
@@ -9607,8 +9767,7 @@ func _screenshot_wildlife(mode: String) -> void:
 		hud_district.visible = false
 	match mode:
 		"start":
-			started = false
-			start_panel.visible = true
+			_show_start()
 		"hud":
 			player.global_position = Vector3(345, 2.0, -240)
 			yaw = 2.6; pitch = -0.05
