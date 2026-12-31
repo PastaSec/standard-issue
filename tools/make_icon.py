@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Standard Issue app icon: Florida-noir shield badge, gold on deep teal.
 Palmetto fronds + sunset stripes + gator silhouette + star. Original art."""
-import math, pathlib
+import math, os, pathlib
 from PIL import Image, ImageDraw, ImageFilter
 
-ROOT = pathlib.Path.home() / "workspace/standard-issue"
-OUT = pathlib.Path.home() / "workspace/your_files/standard-issue"
+# Project root is the parent of tools/, so this runs from any checkout.
+# Set SI_ICON_OUT to write the preview sheet somewhere other than the repo.
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT = pathlib.Path(os.environ.get("SI_ICON_OUT", ROOT))
 SS = 4  # supersample
 
 TEAL_TOP = (7, 42, 51)      # deep teal-navy

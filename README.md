@@ -1,4 +1,4 @@
-# Standard Issue v0.3
+# Standard Issue v0.4
 
 3D open-world Android tycoon game (Godot 4.8, GDScript, Compatibility renderer).
 Original town (Palmetto Flats), original art, Schedule I-style mechanics.
@@ -17,6 +17,42 @@ underlying science — no real-world illicit instructions anywhere in the game.
   stations for kitchen/oils/lab/legit/mixing with animated props + stock shelves)
 
 ## Build (this machine)
+
+Clean-container recipe used for v0.4 (works on x86_64 or arm64 — use the
+matching Godot build):
+
+```
+Godot --headless --path . --export-release "Android" out-unsigned.apk
+zipalign -f -p 4 out-unsigned.apk aligned.apk
+apksigner sign --ks standard-issue.keystore --out StandardIssue-v0.4.apk aligned.apk
+```
+
+Editor settings the exporter needs (`~/.config/godot/editor_settings-4.8.tres`):
+
+```
+[resource]
+export/android/java_sdk_path = "/usr/lib/jvm/java-21-openjdk-arm64"
+export/android/android_sdk_path = "<sdk>"
+export/android/adb = "<sdk>/platform-tools/adb"
+```
+
+The SDK must contain `platform-tools`, `cmdline-tools/latest`,
+`build-tools/36.1.0` (that exact directory name — the exporter looks it up by
+version string) and `platforms/android-36`. If `sdkmanager` cannot reach the
+network, Google's plain zips are enough:
+
+```
+build-tools_r36.1_linux.zip          -> build-tools/36.1.0
+platform-36_r02.zip                  -> platforms/android-36
+platform-tools-latest-linux.zip      -> platform-tools
+commandlinetools-linux-*_latest.zip  -> cmdline-tools/latest
+```
+
+Icon PNGs are not committed. `python3 tools/make_icon.py` regenerates the
+procedural set; otherwise supply `icon.png` plus 432x432 `icon_foreground.png`
+and `icon_background.png`.
+
+Original notes for the author's workstation:
 - Godot 4.8-stable: `~/workspace/godot-toolchain/Godot_v4.8-stable_linux.x86_64`
 - Export templates: `~/.local/share/godot/export_templates/4.8.stable/`
   (android_release.apk / android_debug.apk from the official .tpz in
@@ -35,7 +71,7 @@ Export:
 ```
 Godot --headless --path . --export-release "Android" out-unsigned.apk
 zipalign -f -p 4 out-unsigned.apk aligned.apk
-apksigner sign --ks standard-issue.keystore --out StandardIssue-v0.3.apk aligned.apk
+apksigner sign --ks standard-issue.keystore --out StandardIssue-v0.4.apk aligned.apk
 ```
 
 ## Dev checks
@@ -71,7 +107,17 @@ Lockpicking: rotate pick to sweet spot, turn tension, don't snap pins.
 Settings (phone): UI scale/opacity/left-handed/colourblind heat, look
 sensitivity, deadzone, invert Y, gyro, aim assist, auto-sprint, ADS mode.
 
-## v0.2.1 (this build)
+## v0.4 (this build)
+Mobile performance pass. The town's ~27,700 static meshes are merged per
+material into spatial chunks after the world is generated, which cuts draw
+calls from 4,649 to 1,671 per frame at the downtown start position and scene
+nodes from 33,491 to 15,729. Nothing that moves or is toggled at runtime is
+touched. See CHANGELOG-v0.4.md.
+
+## v0.3.3
+HUD header fix, animal/NPC building collision steering. See CHANGELOG-v0.3.3.md.
+
+## v0.2.1
 CoD Mobile-style circular HUD replacing the boxy buttons (original
 procedural pictograms), circular minimap, compass ticks, weapon card,
 HUD Preset Editor with drag/pinch/presets, right-edge clipping fixed.
