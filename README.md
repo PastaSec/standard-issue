@@ -1,4 +1,4 @@
-# Standard Issue v0.4
+# Standard Issue v0.5
 
 3D open-world Android tycoon game (Godot 4.8, GDScript, Compatibility renderer).
 Original town (Palmetto Flats), original art, Schedule I-style mechanics.
@@ -8,7 +8,7 @@ underlying science — no real-world illicit instructions anywhere in the game.
 ## Layout
 - `project.godot`, `main.tscn`, `icon.svg` + `icon*.png` (adaptive icon layers,
   `tools/make_icon.py`), `export_presets.cfg`
-- `scripts/main.gd` — the whole game, procedural world + systems (~11,200 lines: town, businesses,
+- `scripts/main.gd` — the whole game, procedural world + systems (~13,000 lines: town, businesses,
   science crafting, police/factions/weapons/capture, weather, wildlife/pets/fishing,
   swamp/airboats/jetskis, hijacking/chop shop, hotels, lockpicking/robberies/bank heist,
   Easter eggs, skills, Florida-noir UI, v0.3 graphics overhaul: procedural textures,
@@ -105,9 +105,20 @@ traffic lights/signs enforced - tickets for reds/speeding.
 Sneak behind people to pickpocket; search containers Fallout-style.
 Lockpicking: rotate pick to sweet spot, turn tension, don't snap pins.
 Settings (phone): UI scale/opacity/left-handed/colourblind heat, look
-sensitivity, deadzone, invert Y, gyro, aim assist, auto-sprint, ADS mode.
+sensitivity, deadzone, invert Y, gyro, aim assist, auto-sprint, ADS mode,
+master/SFX/ambience volume, mute, test sound.
 
-## v0.4 (this build)
+## v0.5 (this build)
+Audio pass. 34 sounds are synthesised at runtime into AudioStreamWAV buffers
+(no sample files, ~0.45 s once at load) and mixed through SFX / UI / Ambient
+buses under Master. Weapons, reloads, dry fire, melee, tasers, footsteps by
+surface, jumping, engines, sirens, thunder, cash and menu clicks all fire.
+Ambience follows time of day and location (birds, crickets, swamp frogs, rain
+bed). Phone > Settings > AUDIO has master/SFX/ambience steppers, a mute toggle
+and a test button; levels persist in the HUD layout JSON. `tools/analyze_audio.py`
+verifies the generated waveforms offline. See CHANGELOG-v0.5.md.
+
+## v0.4
 Mobile performance pass. The town's ~27,700 static meshes are merged per
 material into spatial chunks after the world is generated, which cuts draw
 calls from 4,649 to 1,671 per frame at the downtown start position and scene

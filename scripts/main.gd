@@ -191,6 +191,8 @@ var start_panel: PanelContainer
 var pause_panel: PanelContainer
 var phone_panel: PanelContainer
 var phone_content: VBoxContainer
+var phone_scroll: ScrollContainer
+var phone_audio_anchor: Label
 var phone_title: Label
 var menu_panel: PanelContainer
 var menu_box: VBoxContainer
@@ -771,6 +773,9 @@ func _ready() -> void:
 		_load_game()
 	_refresh_all_ui()
 	_show_start()
+	# v0.5: synthesise the sound bank one frame after the start screen paints
+	# so the title appears instantly instead of waiting on ~200ms of DSP.
+	call_deferred("_setup_audio")
 	print("STANDARD_ISSUE_READY counts=", counts, " businesses=", businesses.size(), " customers=", customers.size())
 	if "--autotest" in OS.get_cmdline_user_args():
 		call_deferred("_autotest")
@@ -2411,6 +2416,7 @@ func _btn(parent: Node, text: String, size_px := 24) -> Button:
 	b.button_up.connect(func() -> void:
 		var tw := create_tween()
 		tw.tween_property(b, "scale", Vector2.ONE, 0.1))
+	b.pressed.connect(func() -> void: _ui_sfx("ui_click"))
 	parent.add_child(b)
 	return b
 
@@ -2541,6 +2547,7 @@ func _circle_btn(id: String, icon: String, caption: String) -> CircleButton:
 	b.mouse_filter = Control.MOUSE_FILTER_STOP
 	ui.add_child(b)
 	hud_buttons[id] = b
+	b.pressed.connect(func() -> void: _ui_sfx("ui_click", -7.0))
 	return b
 
 func _build_ui() -> void:
@@ -2742,7 +2749,7 @@ func _build_start_panel() -> void:
 	sscroll.add_child(v)
 	var title := _lbl(v, "STANDARD ISSUE", 46, UI_ACCENT)
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	var sub := _lbl(v, "PALMETTO FLATS, FLORIDA - v0.4\nStatic-batched world: ~2.8x fewer draw calls, smoother on Android.", 19, UI_TEAL)
+	var sub := _lbl(v, "PALMETTO FLATS, FLORIDA - v0.5\nStatic-batched world + 34 synthesised sounds with a full audio mixer.", 19, UI_TEAL)
 	sub.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	var controls := _lbl(v, "Left stick move (edge = sprint) - drag right to look - round icon buttons do the labelled thing. Controller supported. Settings > HUD Preset Editor to drag/resize buttons.\nGrow -> dry/cure -> package/mix -> sell -> reinvest. Curfew 22:00. Sleep to save.", 17, Color(0.85, 0.9, 0.85))
@@ -2774,7 +2781,7 @@ func _build_start_panel() -> void:
 		_reset_state(true)
 		_refresh_all_ui()
 		toast("Fresh start. $120, seeds in pocket, motel room waiting."))
-	_lbl(v, "v0.4 - mobile performance pass: static world geometry is merged per material into spatial chunks, cutting draw calls from ~4.6k to ~1.7k per frame and scene nodes from ~33k to ~16k. Everything else from v0.3.3 carries over: HUD header fix, animal/NPC pathing, startup scaling, Back button, interactive map, procedural textures, lighting/shadows, detailed interiors, visible plants and equipment.", 15, Color(0.7, 0.75, 0.7)).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_lbl(v, "v0.5 - audio pass: 34 sounds synthesised at runtime (no sample files), wired through SFX/UI/Ambient buses with Master, SFX and Ambience sliders, a mute toggle and a test button in Phone > Settings. Weapons, reloads, footsteps by surface, jumping, engines, sirens, weather thunder, cash and menu clicks all fire. v0.4 static batching carries over: draw calls ~4.6k to ~1.7k, scene nodes ~33k to ~16k.", 15, Color(0.7, 0.75, 0.7)).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 
 func _build_pause_panel() -> void:
 	pause_panel = _panel(ui, Vector4(0.3, 0.12, 0.7, 0.88), Vector4.ZERO)
@@ -2850,6 +2857,7 @@ func _build_phone_panel() -> void:
 	phone_content = VBoxContainer.new()
 	phone_content.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	phone_content.add_theme_constant_override("separation", 8)
+	phone_scroll = scroll
 	scroll.add_child(phone_content)
 	var close := _btn(v, "\u2715 Close Phone", 28)
 	close.custom_minimum_size = Vector2(0, 74)
@@ -2867,6 +2875,8 @@ func _show_start() -> void:
 func _start_game() -> void:
 	start_panel.visible = false
 	started = true
+	_last_cash_seen = cash
+	_ui_sfx("ui_open")
 	if OS.has_feature("pc"):
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	toast("Day %d. Push joystick to the edge (or Sprint Lock) to RUN - watch stamina. Motel room ahead." % day)
@@ -2876,6 +2886,7 @@ func _toggle_pause() -> void:
 		return
 	paused_game = not paused_game
 	pause_panel.visible = paused_game
+	_ui_sfx("ui_open" if paused_game else "ui_close", -6.0)
 	if paused_game:
 		pause_panel.move_to_front()
 	if OS.has_feature("pc"):
@@ -2885,6 +2896,7 @@ func _close_phone() -> void:
 	# Unconditional: phone can be opened from start/pause Settings where
 	# started/paused guards in _toggle_phone made Close a dead button.
 	phone_panel.visible = false
+	_ui_sfx("ui_close", -6.0)
 	if OS.has_feature("pc") and started and not paused_game and not menu_panel.visible:
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 
@@ -2893,6 +2905,7 @@ func _open_phone(tab := "") -> void:
 		phone_tab = tab
 	phone_panel.visible = true
 	phone_panel.move_to_front()
+	_ui_sfx("ui_open", -6.0)
 	_refresh_phone()
 	if OS.has_feature("pc"):
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
@@ -3074,6 +3087,7 @@ func _reset_joy_knob() -> void:
 func _jump() -> void:
 	if started and not _menu_open() and vehicle == "" and player.is_on_floor():
 		vel_y = 6.2
+		_sfx("jump", -9.0, rng.randf_range(0.94, 1.06))
 
 func _physics_process(delta: float) -> void:
 	if not started or paused_game or _menu_open():
@@ -3140,6 +3154,16 @@ func _physics_process(delta: float) -> void:
 		vel_y -= 22.0 * delta
 	player.velocity = Vector3(dir.x * speed, vel_y, dir.z * speed)
 	player.move_and_slide()
+	# v0.5 footsteps: distance-based so they track speed, not frame rate
+	if player.is_on_floor() and input_vec.length() > 0.15 and mud_stuck <= 0.0:
+		var travelled: float = player.get_real_velocity().length()
+		_step_accum += travelled * delta
+		var stride := 0.95 if sprinting_now else (0.62 if sneaking else 0.78)
+		if _step_accum >= stride:
+			_step_accum = 0.0
+			_play_footstep()
+	else:
+		_step_accum = 0.0
 	_apply_camera()
 	# keep player in world (town + island + interiors are exempt via x>1500 check)
 	var p := player.global_position
@@ -3380,6 +3404,11 @@ func _process(delta: float) -> void:
 		marker.visible = has_objective
 		if has_objective:
 			marker.global_position = objective_pos + Vector3(0, 3.2 + sin(Time.get_ticks_msec() * 0.004) * 0.5, 0)
+	# v0.5 audio: ambience beds, weather layer, engine pitch, siren distance
+	_audio_tick(delta)
+	if cash > _last_cash_seen:
+		_sfx("cash", -8.0, rng.randf_range(0.97, 1.05))
+	_last_cash_seen = cash
 	save_timer -= delta
 	if save_timer <= 0.0:
 		save_timer = 45.0
@@ -5951,6 +5980,7 @@ func _reload_weapon() -> void:
 			toast("No reserve ammo. Gun store.")
 		return
 	reloading = float(WEAPON_DEFS[current_weapon].reload)
+	_sfx("reload", -4.0, rng.randf_range(0.95, 1.05))
 	toast("Reloading %s..." % current_weapon)
 
 func _fire_weapon() -> void:
@@ -5976,13 +6006,16 @@ func _fire_weapon() -> void:
 	if int(def.mag) > 0:
 		if int(w.mag) <= 0:
 			toast("Click. Empty - Reload.")
+			_sfx("dryfire", -5.0, rng.randf_range(0.96, 1.04))
 			fire_cooldown = 0.35
 			return
 		w.mag = int(w.mag) - 1
 	fire_cooldown = float(def.rate)
+	_weapon_fire_sfx(current_weapon, bool(attachments.suppressor))
 	w.condition = clampf(float(w.condition) - 0.4, 0, 100)
 	if float(w.condition) < 15.0 and rng.randf() < 0.25:
 		toast("Weapon jammed! Condition low - repair at gun store.")
+		_ui_sfx("ui_error", -6.0)
 		fire_cooldown = 1.2
 		return
 	# recoil
@@ -6400,6 +6433,7 @@ func _load_game() -> void:
 		return
 	var d: Dictionary = parsed
 	cash = int(d.get("cash", cash)); bank = int(d.get("bank", 0))
+	_last_cash_seen = cash
 	reputation = int(d.get("reputation", 0)); heat = float(d.get("heat", 0.0))
 	wanted = int(d.get("wanted", 0)); day = int(d.get("day", 1))
 	time_hours = float(d.get("time_hours", 8.0)); stamina = float(d.get("stamina", 100.0))
@@ -6581,6 +6615,7 @@ func _autotest() -> void:
 	_autotest_responsive()
 	_autotest_animal_collision()
 	_autotest_equipment()
+	_autotest_audio()
 	print("AUTOTEST_OK counts=", counts)
 	get_tree().quit()
 
@@ -10045,6 +10080,15 @@ func _screenshot_wildlife(mode: String) -> void:
 			waypoint_pos = businesses[0].pos
 			waypoint_name = businesses[0].name
 			_refresh_phone()
+		"settings", "settings_audio":
+			phone_tab = "Settings"
+			phone_panel.visible = true
+			phone_panel.move_to_front()
+			_refresh_phone()
+			await get_tree().process_frame
+			await get_tree().process_frame
+			if mode == "settings_audio" and phone_audio_anchor and phone_scroll:
+				phone_scroll.scroll_vertical = maxi(0, int(phone_audio_anchor.position.y) - 12)
 		"phone_close":
 			phone_tab = "Messages"
 			phone_panel.visible = true
@@ -10191,7 +10235,7 @@ func _screenshot_wildlife(mode: String) -> void:
 
 # ================================================================ v0.2 UI OVERHAUL
 # Florida-noir / tycoon: dark glass panels, sunset-gold accent, teal secondary.
-var ui_settings := {"scale": 1.0, "opacity": 0.92, "left_handed": false, "colourblind_heat": false, "text_size": 1.12, "look_sens": 2.6, "deadzone": 0.18, "invert_y": false, "gyro": false, "aim_assist": 0.5, "auto_sprint": false, "ads_toggle": true, "hud_labels": true, "hud_preset": "CoD-style", "gfx_preset": "Balanced", "fov": 60.0, "fps_counter": false, "frame_cap": 0}
+var ui_settings := {"scale": 1.0, "opacity": 0.92, "left_handed": false, "colourblind_heat": false, "text_size": 1.12, "look_sens": 2.6, "deadzone": 0.18, "invert_y": false, "gyro": false, "aim_assist": 0.5, "auto_sprint": false, "ads_toggle": true, "hud_labels": true, "hud_preset": "CoD-style", "gfx_preset": "Balanced", "fov": 60.0, "fps_counter": false, "frame_cap": 0, "vol_master": 0.9, "vol_sfx": 0.85, "vol_ambient": 0.6, "mute": false}
 var hud_health: ProgressBar
 var vignette: ColorRect
 var floater_label: Label
@@ -10386,7 +10430,11 @@ func _save_hud_layout_file() -> void:
 	var f := FileAccess.open(HUD_LAYOUT_PATH, FileAccess.WRITE)
 	if f:
 		f.store_string(JSON.stringify({"layout": hud_layout, "preset": ui_settings.get("hud_preset", "CoD-style"),
-			"labels": ui_settings.get("hud_labels", true)}))
+			"labels": ui_settings.get("hud_labels", true),
+			"vol_master": float(ui_settings.get("vol_master", 0.9)),
+			"vol_sfx": float(ui_settings.get("vol_sfx", 0.85)),
+			"vol_ambient": float(ui_settings.get("vol_ambient", 0.6)),
+			"mute": bool(ui_settings.get("mute", false))}))
 		f.close()
 
 func _load_hud_layout_file() -> void:
@@ -10405,6 +10453,10 @@ func _load_hud_layout_file() -> void:
 			hud_layout[id] = [float(lay[id][0]), float(lay[id][1]), float(lay[id][2]), float(lay[id][3])]
 	ui_settings.hud_preset = str(parsed.get("preset", "CoD-style"))
 	ui_settings.hud_labels = bool(parsed.get("labels", true))
+	ui_settings.vol_master = clampf(float(parsed.get("vol_master", 0.9)), 0.0, 1.0)
+	ui_settings.vol_sfx = clampf(float(parsed.get("vol_sfx", 0.85)), 0.0, 1.0)
+	ui_settings.vol_ambient = clampf(float(parsed.get("vol_ambient", 0.6)), 0.0, 1.0)
+	ui_settings.mute = bool(parsed.get("mute", false))
 
 func _apply_hud_preset(preset: String) -> void:
 	ui_settings.hud_preset = preset
@@ -10651,6 +10703,28 @@ func _phone_settings_page() -> void:
 	cb.pressed.connect(func() -> void:
 		ui_settings.colourblind_heat = not ui_settings.colourblind_heat
 		_refresh_phone(); _update_hud())
+	phone_audio_anchor = _lbl(phone_content, "AUDIO (v0.5 - every sound is synthesised at runtime)", 22, UI_ACCENT)
+	for spec in [["vol_master", "Master volume", "Master"], ["vol_sfx", "Sound effects", "SFX"], ["vol_ambient", "Ambience", "Ambient"]]:
+		var akey: String = spec[0]
+		var alabel: String = spec[2]
+		_lbl(phone_content, "%s: %d%%" % [spec[1], int(round(float(ui_settings.get(akey, 0.8)) * 100.0))], 20)
+		var arow := HBoxContainer.new(); phone_content.add_child(arow)
+		for astep in [-0.1, 0.1]:
+			var ast: float = astep
+			var ab := _btn(arow, alabel + " " + ("-" if ast < 0 else "+"), 20)
+			ab.pressed.connect(func() -> void:
+				ui_settings[akey] = clampf(float(ui_settings.get(akey, 0.8)) + ast, 0.0, 1.0)
+				_apply_audio_settings(); _save_hud_layout_file(); _refresh_phone())
+	var muteb := _btn(phone_content, "Mute all audio: " + ("ON" if ui_settings.get("mute", false) else "OFF"), 20)
+	muteb.pressed.connect(func() -> void:
+		ui_settings.mute = not ui_settings.get("mute", false)
+		_apply_audio_settings(); _save_hud_layout_file(); _refresh_phone())
+	var testb := _btn(phone_content, "TEST SOUND (gunshot + pickup + click)", 20)
+	testb.pressed.connect(func() -> void:
+		_sfx("shot_pistol", 0.0, 1.0)
+		_sfx("pickup", -2.0, 1.0)
+		_ui_sfx("ui_tick", -2.0))
+	_lbl(phone_content, "Three buses under Master: SFX (weapons, footsteps, engines, sirens), UI (menus, phone), Ambient (birds, crickets, swamp, rain, thunder). Volumes save with the HUD layout.", 18).autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_lbl(phone_content, "GRAPHICS (v0.3 overhaul)", 22, UI_ACCENT)
 	var gfxb := _btn(phone_content, "Quality preset: " + str(ui_settings.get("gfx_preset", "Balanced")) + " (tap to cycle)", 20)
 	gfxb.pressed.connect(func() -> void:
@@ -12331,3 +12405,557 @@ func _batch_static_geometry() -> void:
 	_batch_arr_cache.clear()
 	print("BATCH_OK merged=", merged, " meshes=", built, " skipped=", skipped,
 		" ms=", Time.get_ticks_msec() - t0)
+
+# ================================================================ v0.5 PROCEDURAL AUDIO
+# No sample files, no licences: every sound is synthesised into an
+# AudioStreamWAV at load time from oscillators and filtered noise. Three
+# buses under Master (SFX / UI / Ambient) so the settings menu can balance
+# them independently. One-shot effects come from a small round-robin player
+# pool; ambience, engine and siren are dedicated looping players.
+const AUDIO_RATE := 22050
+const AMB_RATE := 11025
+
+var sfx_bank := {}
+var sfx_pool: Array = []
+var sfx_cursor := 0
+var amb_player: AudioStreamPlayer
+var amb_weather: AudioStreamPlayer
+var engine_player: AudioStreamPlayer
+var siren_player: AudioStreamPlayer
+var audio_ready := false
+var _ambient_current := ""
+var _thunder_timer := 8.0
+var _step_accum := 0.0
+var _last_cash_seen := 0
+var _siren_gain := -60.0
+
+func _setup_audio() -> void:
+	if audio_ready:
+		return
+	var t0 := Time.get_ticks_msec()
+	for bus_name in ["SFX", "UI", "Ambient"]:
+		if AudioServer.get_bus_index(bus_name) == -1:
+			var idx := AudioServer.bus_count
+			AudioServer.add_bus(idx)
+			AudioServer.set_bus_name(idx, bus_name)
+			AudioServer.set_bus_send(idx, "Master")
+	_build_sfx_bank()
+	for i in range(10):
+		var p := AudioStreamPlayer.new()
+		p.bus = "SFX"
+		p.process_mode = Node.PROCESS_MODE_ALWAYS
+		add_child(p)
+		sfx_pool.append(p)
+	amb_player = AudioStreamPlayer.new()
+	amb_player.bus = "Ambient"
+	amb_player.volume_db = -12.0
+	add_child(amb_player)
+	amb_weather = AudioStreamPlayer.new()
+	amb_weather.bus = "Ambient"
+	amb_weather.volume_db = -14.0
+	add_child(amb_weather)
+	engine_player = AudioStreamPlayer.new()
+	engine_player.bus = "SFX"
+	engine_player.volume_db = -12.0
+	add_child(engine_player)
+	siren_player = AudioStreamPlayer.new()
+	siren_player.bus = "SFX"
+	siren_player.volume_db = -60.0
+	add_child(siren_player)
+	audio_ready = true
+	_last_cash_seen = cash
+	_apply_audio_settings()
+	print("AUDIO_OK sounds=", sfx_bank.size(), " ms=", Time.get_ticks_msec() - t0)
+	if "--dumpaudio" in OS.get_cmdline_user_args():
+		_dump_audio_bank()
+
+func _dump_audio_bank() -> void:
+	# Dev tool: `-- --dumpaudio` writes every synthesised stream to user://audio
+	# so the waveforms can be inspected without an audio device (CI, headless).
+	var dir := "user://audio"
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
+	for k in sfx_bank.keys():
+		var st = sfx_bank[k]
+		if st is AudioStreamWAV:
+			st.save_to_wav(ProjectSettings.globalize_path(dir + "/" + str(k) + ".wav"))
+	print("AUDIO_DUMP dir=", ProjectSettings.globalize_path(dir), " count=", sfx_bank.size())
+
+func _apply_audio_settings() -> void:
+	if not audio_ready:
+		return
+	var muted := bool(ui_settings.get("mute", false))
+	AudioServer.set_bus_mute(0, muted)
+	AudioServer.set_bus_volume_db(0, _vol_db(float(ui_settings.get("vol_master", 0.9))))
+	for bus_name in ["SFX", "UI"]:
+		var idx := AudioServer.get_bus_index(bus_name)
+		if idx >= 0:
+			AudioServer.set_bus_volume_db(idx, _vol_db(float(ui_settings.get("vol_sfx", 0.85))))
+	var aidx := AudioServer.get_bus_index("Ambient")
+	if aidx >= 0:
+		AudioServer.set_bus_volume_db(aidx, _vol_db(float(ui_settings.get("vol_ambient", 0.6))))
+
+func _vol_db(v: float) -> float:
+	if v <= 0.001:
+		return -80.0
+	return linear_to_db(clampf(v, 0.0, 1.0))
+
+func _sfx(name: String, vol_db := 0.0, pitch := 1.0, bus := "SFX") -> void:
+	if not audio_ready or bool(ui_settings.get("mute", false)):
+		return
+	var st = sfx_bank.get(name, null)
+	if st == null or sfx_pool.is_empty():
+		return
+	var p: AudioStreamPlayer = sfx_pool[sfx_cursor]
+	sfx_cursor = (sfx_cursor + 1) % sfx_pool.size()
+	p.stream = st
+	p.bus = bus
+	p.volume_db = vol_db
+	p.pitch_scale = clampf(pitch * rng.randf_range(0.97, 1.03), 0.5, 2.2)
+	p.play()
+
+func _ui_sfx(name: String, vol_db := -4.0) -> void:
+	_sfx(name, vol_db, 1.0, "UI")
+
+# ---------------------------------------------------------------- synthesis
+func _abuf(dur: float, rate := AUDIO_RATE) -> PackedFloat32Array:
+	var b := PackedFloat32Array()
+	b.resize(int(maxf(dur, 0.01) * float(rate)))
+	b.fill(0.0)
+	return b
+
+func _tone(b: PackedFloat32Array, rate: int, start_s: float, dur: float,
+		f0: float, f1: float, amp: float, wave := 0, decay := 0.0) -> void:
+	var i0 := int(start_s * float(rate))
+	var n := int(dur * float(rate))
+	if n <= 0:
+		return
+	var phase := 0.0
+	var inv := 1.0 / maxf(dur, 0.0001)
+	for i in n:
+		var idx := i0 + i
+		if idx >= b.size():
+			break
+		var t := float(i) / float(rate)
+		var f := lerpf(f0, f1, float(i) * inv)
+		phase += TAU * f / float(rate)
+		var s := 0.0
+		match wave:
+			0:
+				s = sin(phase)
+			1:
+				s = 1.0 if sin(phase) >= 0.0 else -1.0
+			2:
+				s = fmod(phase, TAU) / PI - 1.0
+			_:
+				s = absf(fmod(phase, TAU) / PI - 1.0) * 2.0 - 1.0
+		b[idx] = b[idx] + s * amp * exp(-t * decay)
+
+func _noise(b: PackedFloat32Array, rate: int, start_s: float, dur: float,
+		amp: float, decay: float, cutoff: float) -> void:
+	var i0 := int(start_s * float(rate))
+	var n := int(dur * float(rate))
+	if n <= 0:
+		return
+	var y := 0.0
+	var a := clampf(cutoff, 0.002, 1.0)
+	for i in n:
+		var idx := i0 + i
+		if idx >= b.size():
+			break
+		var t := float(i) / float(rate)
+		y += a * (rng.randf_range(-1.0, 1.0) - y)
+		b[idx] = b[idx] + y * amp * exp(-t * decay)
+
+func _norm(b: PackedFloat32Array, peak := 0.85) -> PackedFloat32Array:
+	# Also blocks DC: saw/square bursts that start mid-cycle leave a constant
+	# offset which wastes headroom and thumps on the phone speaker. Peak is
+	# re-measured around the mean so the scaled signal cannot clip.
+	var n := b.size()
+	if n == 0:
+		return b
+	var mx := 0.0
+	var mn := 0.0
+	var sum := 0.0
+	for i in n:
+		var v := b[i]
+		sum += v
+		mx = maxf(mx, v)
+		mn = minf(mn, v)
+	var mean := sum / float(n)
+	var span := maxf(mx - mean, mean - mn)
+	if span > 0.0001:
+		var k := peak / span
+		for i in n:
+			b[i] = (b[i] - mean) * k
+	else:
+		for i in n:
+			b[i] = 0.0
+	return b
+
+func _fade_edges(b: PackedFloat32Array, rate: int, secs := 0.05) -> PackedFloat32Array:
+	var n := int(secs * float(rate))
+	var total := b.size()
+	if n <= 1 or n * 2 >= total:
+		return b
+	for i in n:
+		var k := float(i) / float(n)
+		b[i] = b[i] * k
+		b[total - 1 - i] = b[total - 1 - i] * k
+	return b
+
+func _wav(b: PackedFloat32Array, rate: int, loop := false) -> AudioStreamWAV:
+	var bytes := PackedByteArray()
+	bytes.resize(b.size() * 2)
+	for i in b.size():
+		bytes.encode_s16(i * 2, int(clampf(b[i], -1.0, 1.0) * 32000.0))
+	var w := AudioStreamWAV.new()
+	w.format = AudioStreamWAV.FORMAT_16_BITS
+	w.mix_rate = rate
+	w.stereo = false
+	w.data = bytes
+	if loop:
+		w.loop_mode = AudioStreamWAV.LOOP_FORWARD
+		w.loop_begin = 0
+		w.loop_end = b.size()
+	return w
+
+func _build_sfx_bank() -> void:
+	var r := AUDIO_RATE
+	# ---- interface
+	var b := _abuf(0.06, r)
+	_tone(b, r, 0.0, 0.05, 1250.0, 1150.0, 0.55, 0, 55.0)
+	_noise(b, r, 0.0, 0.012, 0.25, 180.0, 0.9)
+	sfx_bank["ui_click"] = _wav(_norm(b, 0.5), r)
+
+	b = _abuf(0.10, r)
+	_tone(b, r, 0.0, 0.09, 620.0, 430.0, 0.6, 0, 34.0)
+	sfx_bank["ui_back"] = _wav(_norm(b, 0.45), r)
+
+	b = _abuf(0.13, r)
+	_tone(b, r, 0.0, 0.11, 470.0, 900.0, 0.6, 0, 26.0)
+	sfx_bank["ui_open"] = _wav(_norm(b, 0.45), r)
+
+	b = _abuf(0.13, r)
+	_tone(b, r, 0.0, 0.11, 900.0, 460.0, 0.6, 0, 26.0)
+	sfx_bank["ui_close"] = _wav(_norm(b, 0.45), r)
+
+	b = _abuf(0.22, r)
+	_tone(b, r, 0.0, 0.20, 235.0, 205.0, 0.5, 1, 12.0)
+	_tone(b, r, 0.02, 0.18, 155.0, 148.0, 0.3, 1, 14.0)
+	sfx_bank["ui_error"] = _wav(_norm(b, 0.5), r)
+
+	b = _abuf(0.16, r)
+	_tone(b, r, 0.0, 0.13, 900.0, 1350.0, 0.45, 0, 30.0)
+	sfx_bank["ui_tick"] = _wav(_norm(b, 0.42), r)
+
+	# ---- weapons
+	b = _abuf(0.30, r)
+	_noise(b, r, 0.0, 0.20, 0.9, 26.0, 0.55)
+	_tone(b, r, 0.0, 0.16, 120.0, 55.0, 0.8, 0, 22.0)
+	sfx_bank["shot_pistol"] = _wav(_norm(b, 0.8), r)
+
+	b = _abuf(0.34, r)
+	_noise(b, r, 0.0, 0.22, 0.9, 22.0, 0.78)
+	_tone(b, r, 0.0, 0.18, 105.0, 45.0, 0.85, 0, 20.0)
+	sfx_bank["shot_rifle"] = _wav(_norm(b, 0.85), r)
+
+	b = _abuf(0.46, r)
+	_noise(b, r, 0.0, 0.34, 0.95, 14.0, 0.42)
+	_tone(b, r, 0.0, 0.26, 92.0, 38.0, 0.9, 0, 15.0)
+	sfx_bank["shot_shotgun"] = _wav(_norm(b, 0.9), r)
+
+	b = _abuf(0.09, r)
+	_tone(b, r, 0.0, 0.02, 2100.0, 1800.0, 0.6, 1, 120.0)
+	_noise(b, r, 0.0, 0.02, 0.4, 150.0, 0.9)
+	sfx_bank["dryfire"] = _wav(_norm(b, 0.45), r)
+
+	b = _abuf(0.44, r)
+	for t0 in [0.0, 0.16, 0.27]:
+		_noise(b, r, float(t0), 0.035, 0.5, 90.0, 0.7)
+		_tone(b, r, float(t0), 0.03, 900.0, 700.0, 0.35, 1, 90.0)
+	sfx_bank["reload"] = _wav(_norm(b, 0.55), r)
+
+	b = _abuf(0.26, r)
+	_noise(b, r, 0.0, 0.24, 0.7, 7.0, 0.16)
+	sfx_bank["melee"] = _wav(_norm(b, 0.55), r)
+
+	b = _abuf(0.30, r)
+	_noise(b, r, 0.0, 0.26, 0.5, 9.0, 0.45)
+	for i in range(9):
+		_tone(b, r, 0.02 + float(i) * 0.028, 0.02, 1800.0 + float(i) * 90.0, 1500.0, 0.28, 1, 90.0)
+	sfx_bank["zap"] = _wav(_norm(b, 0.6), r)
+
+	b = _abuf(0.24, r)
+	_noise(b, r, 0.0, 0.22, 0.5, 9.0, 0.2)
+	_tone(b, r, 0.0, 0.14, 320.0, 180.0, 0.2, 0, 14.0)
+	sfx_bank["throw"] = _wav(_norm(b, 0.45), r)
+
+	b = _abuf(0.22, r)
+	_tone(b, r, 0.0, 0.18, 130.0, 70.0, 0.9, 0, 26.0)
+	_noise(b, r, 0.0, 0.06, 0.6, 60.0, 0.5)
+	sfx_bank["hit"] = _wav(_norm(b, 0.75), r)
+
+	# ---- movement
+	b = _abuf(0.10, r)
+	_noise(b, r, 0.0, 0.08, 0.5, 55.0, 0.22)
+	sfx_bank["step_grass"] = _wav(_norm(b, 0.30), r)
+
+	b = _abuf(0.10, r)
+	_noise(b, r, 0.0, 0.05, 0.6, 90.0, 0.65)
+	_tone(b, r, 0.0, 0.03, 1100.0, 900.0, 0.2, 1, 140.0)
+	sfx_bank["step_hard"] = _wav(_norm(b, 0.28), r)
+
+	b = _abuf(0.20, r)
+	_noise(b, r, 0.0, 0.18, 0.6, 16.0, 0.30)
+	sfx_bank["step_water"] = _wav(_norm(b, 0.34), r)
+
+	b = _abuf(0.18, r)
+	_noise(b, r, 0.0, 0.10, 0.35, 40.0, 0.25)
+	sfx_bank["jump"] = _wav(_norm(b, 0.35), r)
+
+	# ---- economy / progress
+	b = _abuf(0.42, r)
+	_tone(b, r, 0.0, 0.18, 1560.0, 1500.0, 0.5, 0, 16.0)
+	_tone(b, r, 0.0, 0.16, 2340.0, 2300.0, 0.25, 0, 18.0)
+	_tone(b, r, 0.10, 0.20, 1980.0, 1900.0, 0.45, 0, 14.0)
+	_tone(b, r, 0.10, 0.18, 2970.0, 2900.0, 0.2, 0, 16.0)
+	sfx_bank["cash"] = _wav(_norm(b, 0.55), r)
+
+	b = _abuf(0.14, r)
+	_tone(b, r, 0.0, 0.12, 620.0, 1320.0, 0.5, 0, 22.0)
+	sfx_bank["pickup"] = _wav(_norm(b, 0.45), r)
+
+	b = _abuf(0.55, r)
+	var chime := PackedFloat32Array([660.0, 880.0, 1320.0])
+	for i in range(3):
+		_tone(b, r, float(i) * 0.10, 0.16, chime[i], chime[i], 0.5, 0, 14.0)
+	sfx_bank["success"] = _wav(_norm(b, 0.6), r)
+
+	b = _abuf(0.45, r)
+	_tone(b, r, 0.0, 0.18, 420.0, 380.0, 0.5, 3, 10.0)
+	_tone(b, r, 0.14, 0.24, 300.0, 190.0, 0.5, 3, 8.0)
+	sfx_bank["fail"] = _wav(_norm(b, 0.55), r)
+
+	b = _abuf(0.78, r)
+	var fanfare := PackedFloat32Array([523.0, 659.0, 784.0, 1046.0])
+	for i in range(4):
+		_tone(b, r, float(i) * 0.09, 0.22, fanfare[i], fanfare[i], 0.45, 0, 9.0)
+	sfx_bank["level_up"] = _wav(_norm(b, 0.65), r)
+
+	b = _abuf(0.70, r)
+	for i in range(4):
+		var f3: float = 880.0 if i % 2 == 0 else 620.0
+		_tone(b, r, float(i) * 0.16, 0.14, f3, f3, 0.4, 1, 6.0)
+	sfx_bank["alarm"] = _wav(_norm(b, 0.6), r)
+
+	# ---- doors, water, weather
+	b = _abuf(0.40, r)
+	_noise(b, r, 0.0, 0.30, 0.5, 9.0, 0.10)
+	_tone(b, r, 0.0, 0.28, 190.0, 150.0, 0.35, 2, 8.0)
+	sfx_bank["door"] = _wav(_norm(b, 0.5), r)
+
+	b = _abuf(0.30, r)
+	_noise(b, r, 0.0, 0.26, 0.6, 11.0, 0.35)
+	_tone(b, r, 0.02, 0.18, 420.0, 780.0, 0.25, 0, 16.0)
+	sfx_bank["water"] = _wav(_norm(b, 0.45), r)
+
+	b = _abuf(2.8, r)
+	_noise(b, r, 0.0, 2.6, 0.9, 1.6, 0.05)
+	_tone(b, r, 0.0, 1.2, 55.0, 32.0, 0.5, 0, 2.2)
+	sfx_bank["thunder"] = _wav(_norm(b, 0.8), r)
+
+	# ---- loops: engine, siren, ambience
+	var er := AUDIO_RATE
+	b = _abuf(1.0, er)
+	_tone(b, er, 0.0, 1.0, 55.0, 55.0, 0.55, 2, 0.0)
+	_tone(b, er, 0.0, 1.0, 110.0, 110.0, 0.28, 2, 0.0)
+	_tone(b, er, 0.0, 1.0, 165.0, 165.0, 0.14, 2, 0.0)
+	_noise(b, er, 0.0, 1.0, 0.10, 0.0, 0.08)
+	sfx_bank["engine"] = _wav(_norm(b, 0.6), er, true)
+
+	b = _abuf(2.0, er)
+	var ph := 0.0
+	for i in b.size():
+		var t := float(i) / float(er)
+		var f := 820.0 + 260.0 * sin(TAU * t / 2.0)
+		ph += TAU * f / float(er)
+		b[i] = (sin(ph) * 0.6 + sin(ph * 2.0) * 0.15) * (0.75 + 0.25 * sin(TAU * t / 2.0))
+	sfx_bank["siren"] = _wav(_norm(b, 0.6), er, true)
+
+	var ar := AMB_RATE
+	b = _abuf(6.0, ar)
+	for i in range(14):
+		var t0 := rng.randf_range(0.1, 5.4)
+		var f0 := rng.randf_range(2200.0, 3600.0)
+		var dur := rng.randf_range(0.05, 0.12)
+		for k in range(2):
+			_tone(b, ar, t0 + float(k) * 0.09, dur, f0, f0 * rng.randf_range(1.05, 1.3), 0.16, 0, 40.0)
+	sfx_bank["amb_birds"] = _wav(_fade_edges(_norm(b, 0.45), ar, 0.05), ar, true)
+
+	b = _abuf(6.0, ar)
+	for i in range(16):
+		var t1 := 0.2 + float(i) * 0.48
+		for k in range(3):
+			_tone(b, ar, t1 + float(k) * 0.035, 0.02, 4300.0, 4200.0, 0.18, 0, 120.0)
+	sfx_bank["amb_crickets"] = _wav(_fade_edges(_norm(b, 0.35), ar, 0.05), ar, true)
+
+	b = _abuf(6.0, ar)
+	_noise(b, ar, 0.0, 6.0, 0.55, 0.0, 0.30)
+	_noise(b, ar, 0.0, 6.0, 0.25, 0.0, 0.08)
+	sfx_bank["amb_rain"] = _wav(_fade_edges(_norm(b, 0.5), ar, 0.06), ar, true)
+
+	b = _abuf(6.0, ar)
+	_noise(b, ar, 0.0, 6.0, 0.5, 0.0, 0.035)
+	for i in range(5):
+		var t2 := rng.randf_range(0.3, 5.2)
+		_tone(b, ar, t2, 0.5, rng.randf_range(120.0, 190.0), rng.randf_range(90.0, 140.0), 0.12, 0, 3.0)
+	sfx_bank["amb_swamp"] = _wav(_fade_edges(_norm(b, 0.4), ar, 0.06), ar, true)
+
+# ---------------------------------------------------------------- runtime mix
+func _play_footstep() -> void:
+	var p := player.global_position
+	var snd := "step_grass"
+	if _in_water_area(p) or _in_swamp(p):
+		snd = "step_water"
+	elif p.x > 1500.0 or skating:
+		snd = "step_hard"
+	var vol := -14.0
+	if sneaking or prone:
+		vol = -22.0
+	elif sprinting_now:
+		vol = -10.0
+	_sfx(snd, vol, rng.randf_range(0.92, 1.08))
+
+func _audio_tick(delta: float) -> void:
+	if not audio_ready or player == null:
+		return
+	# ambient bed: birds by day, crickets at night, swamp frogs in the marsh
+	var want := "amb_crickets" if _is_night() else "amb_birds"
+	if _in_swamp(player.global_position):
+		want = "amb_swamp"
+	if _ambient_current != want:
+		_ambient_current = want
+		var st = sfx_bank.get(want, null)
+		if st != null:
+			amb_player.stream = st
+			amb_player.play()
+	# weather layer
+	var wet: bool = weather in ["Rain", "Thunderstorm"]
+	if wet and not amb_weather.playing:
+		var rs = sfx_bank.get("amb_rain", null)
+		if rs != null:
+			amb_weather.stream = rs
+			amb_weather.play()
+	elif not wet and amb_weather.playing:
+		amb_weather.stop()
+	if weather == "Thunderstorm":
+		_thunder_timer -= delta
+		if _thunder_timer <= 0.0:
+			_thunder_timer = rng.randf_range(7.0, 18.0)
+			_sfx("thunder", -3.0, rng.randf_range(0.85, 1.1))
+	# engine loop follows vehicle speed
+	if vehicle != "":
+		if not engine_player.playing:
+			var es = sfx_bank.get("engine", null)
+			if es != null:
+				engine_player.stream = es
+				engine_player.play()
+		engine_player.pitch_scale = clampf(0.78 + absf(vehicle_speed) * 0.035, 0.7, 2.0)
+	elif engine_player.playing:
+		engine_player.stop()
+	# police siren fades in with the nearest cruiser
+	var siren_gain := -60.0
+	if wanted > 0:
+		var nearest := 9999.0
+		for c in cops:
+			if c.has("node") and is_instance_valid(c.node):
+				nearest = minf(nearest, (c.node as Node3D).global_position.distance_to(player.global_position))
+		if nearest < 140.0:
+			siren_gain = linear_to_db(clampf(1.0 - nearest / 140.0, 0.03, 1.0)) - 10.0
+	if siren_gain > -59.0:
+		if not siren_player.playing:
+			var ss = sfx_bank.get("siren", null)
+			if ss != null:
+				siren_player.stream = ss
+				siren_player.play()
+		_siren_gain = lerpf(_siren_gain, siren_gain, clampf(delta * 4.0, 0.0, 1.0))
+		siren_player.volume_db = _siren_gain
+	elif siren_player.playing:
+		_siren_gain = lerpf(_siren_gain, -60.0, clampf(delta * 4.0, 0.0, 1.0))
+		siren_player.volume_db = _siren_gain
+		if _siren_gain < -58.0:
+			siren_player.stop()
+
+func _weapon_sound_key(wn: String) -> String:
+	# v0.5: one place that maps the arsenal onto the synthesised bank. The
+	# autotest asserts every weapon name resolves to a key that exists.
+	match wn:
+		"Fists", "Bat", "Wrench":
+			return "melee"
+		"Taser":
+			return "zap"
+		"Smoke Grenade":
+			return "throw"
+		"Shotgun":
+			return "shot_shotgun"
+		"SMG", "Assault Rifle", "Sniper Rifle":
+			return "shot_rifle"
+		_:
+			return "shot_pistol"
+
+func _weapon_fire_sfx(wn: String, suppressed: bool) -> void:
+	var key := _weapon_sound_key(wn)
+	var vol := -7.0 if suppressed else 0.0
+	match key:
+		"melee":
+			vol = -2.0
+		"zap":
+			vol = -3.0
+		"throw":
+			vol = -4.0
+	_sfx(key, vol, rng.randf_range(0.93, 1.07))
+
+func _autotest_audio() -> void:
+	# v0.5: buses exist, mute/volume reach AudioServer, every weapon name maps
+	# to a real sound, and a one-shot lands on a pool player. CI runs the dummy
+	# driver (no sound device), so this is the regression net for the wiring.
+	assert(audio_ready)
+	var buses: bool = AudioServer.get_bus_index("SFX") > 0 and AudioServer.get_bus_index("UI") > 0 \
+		and AudioServer.get_bus_index("Ambient") > 0
+	ui_settings.mute = true
+	_apply_audio_settings()
+	var muted: bool = AudioServer.is_bus_mute(0)
+	ui_settings.mute = false
+	_apply_audio_settings()
+	var unmuted: bool = not AudioServer.is_bus_mute(0)
+	# 0.5 linear on Master must land near -6 dB
+	ui_settings.vol_master = 0.5
+	_apply_audio_settings()
+	var master_db: float = AudioServer.get_bus_volume_db(0)
+	ui_settings.vol_master = 0.9
+	_apply_audio_settings()
+	var sfx_db: float = AudioServer.get_bus_volume_db(AudioServer.get_bus_index("SFX"))
+	# every weapon in the game must resolve to a stream that exists
+	var missing: Array = []
+	for wn in WEAPON_DEFS.keys():
+		if not sfx_bank.has(_weapon_sound_key(str(wn))):
+			missing.append("%s->%s" % [wn, _weapon_sound_key(str(wn))])
+	for k in ["ui_click", "ui_back", "ui_open", "ui_close", "ui_error", "ui_tick", "dryfire",
+			"reload", "step_grass", "step_hard", "step_water", "jump", "cash", "pickup",
+			"success", "fail", "level_up", "alarm", "door", "water", "thunder", "hit",
+			"engine", "siren", "amb_birds", "amb_crickets", "amb_rain", "amb_swamp"]:
+		if not sfx_bank.has(k):
+			missing.append(k)
+	# a one-shot must actually reach a player
+	_sfx("ui_click", -4.0)
+	var played := false
+	for p in sfx_pool:
+		if p.playing:
+			played = true
+			break
+	print("AUTOTEST_AUDIO_OK buses=%s muted=%s unmuted=%s played=%s sounds=%d missing=%s master_db=%.1f sfx_db=%.1f driver=%s" % [
+		str(buses), str(muted), str(unmuted), str(played), sfx_bank.size(), str(missing),
+		master_db, sfx_db, AudioServer.get_driver_name()])
+	assert(buses and muted and unmuted and played)
+	assert(absf(master_db - (-6.02)) < 0.2)
+	assert(missing.is_empty())
