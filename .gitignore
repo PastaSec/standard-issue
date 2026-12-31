@@ -7,3 +7,19 @@
 export_templates/
 build/
 *.import
+
+# Unreal Engine generated output
+Binaries/
+DerivedDataCache/
+Intermediate/
+Saved/
+Build/
+.vs/
+*.sln
+*.suo
+*.VC.db
+*.VC.opendb
+*.pak
+*.ucas
+*.utoc
+*.obb

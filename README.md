@@ -146,3 +146,20 @@ NPC animation + sound, ADS, territory overlays, full hurricane chain,
 checkpoints, physical heist crew, vehicle/character customisation depth,
 prison/court depth, mayor/elections depth, news/radio depth, festivals,
 investing, pool/darts/poker, armoured truck, bespoke UI icon art.
+
+## Unreal Engine 5.9 port
+
+A separate native Unreal project is in [`Unreal/StandardIssueUE/`](Unreal/StandardIssueUE/).
+The original Godot project remains at the repository root as a fallback; this
+port does not replace it.
+
+The current first-person motel-shift slice includes a procedural room and work
+stations, a short plant/water/grow/harvest loop, drying and packaging, phone
+orders, delivery, cash and reputation. It also has touch-friendly order,
+interact and pause controls plus keyboard shortcuts. Procedural action tones
+play on key interactions and an SFX slider adjusts their volume; ambient music
+and broader soundscape work remain future polish.
+
+Open `Unreal/StandardIssueUE/StandardIssueUE.uproject` with Unreal Engine 5.9.
+See [`Unreal/README.md`](Unreal/README.md) for the port overview and controls.
+Generated Unreal build folders and APKs are intentionally not committed.
